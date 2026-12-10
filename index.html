@@ -157,7 +157,7 @@ function createM3(D) {
   const F = (s) => new Float32Array(bf(s));
   const P0 = F(D.pos), N0 = F(D.nrm), UV = F(D.uv), J = new Uint8Array(bf(D.j)), WT = F(D.w), IDX = new Uint16Array(bf(D.idx)), IB = F(D.ib);
   const NB = D.meta.bones.length, PAR = D.meta.parent, NV = P0.length / 3;
-  const AN = { idle: F(D.idle), walk: F(D.walk) }, LEN = D.meta.nanim;
+  const LEN = D.meta.nanim, AN = {}; for (const k in LEN) AN[k] = F(D[k]);
   const pa = new Float32Array(NB * 10), pb = new Float32Array(NB * 10);
   const G = new Float32Array(NB * 16), SK = new Float32Array(NB * 16), L = new Float32Array(16);
   const OP = new Float32Array(NV * 3), ON = new Float32Array(NV * 3);
@@ -219,10 +219,10 @@ function createM3(D) {
     'attribute vec3 aP,aN;attribute vec2 aT;uniform mat4 uM;varying vec3 vN;varying vec2 vT;' +
     'void main(){vN=aN;vT=aT;gl_Position=uM*vec4(aP,1.);}'));
   gl.attachShader(prog, sh(gl.FRAGMENT_SHADER,
-    'precision mediump float;uniform sampler2D uTex;uniform float uWhite,uA;varying vec3 vN;varying vec2 vT;' +
+    'precision mediump float;uniform sampler2D uTex;uniform float uWhite,uA,uRed;varying vec3 vN;varying vec2 vT;' +
     'void main(){vec3 n=normalize(vN),v=vec3(0.,1.,0.);if(dot(n,v)<0.)n=-n;vec3 c=texture2D(uTex,vT).rgb;' +
     'float d=max(dot(n,normalize(vec3(.4,.8,.7))),0.),e=max(dot(n,normalize(vec3(-.7,.2,-.4))),0.),r=pow(1.-max(dot(n,v),0.),3.);' +
-    'vec3 col=min(c,vec3(1.))*(.52+.62*d+.18*e)+vec3(.55,.45,.8)*r*.18;col=mix(col,vec3(1.),uWhite);' +
+    'vec3 col=min(c,vec3(1.))*(.52+.62*d+.18*e)+vec3(.55,.45,.8)*r*.18;col=mix(col,vec3(1.,.12,.1),uRed);col=mix(col,vec3(1.),uWhite);' +
     'gl_FragColor=vec4(col*uA,uA);}'));
   gl.linkProgram(prog);
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return null;
@@ -232,7 +232,7 @@ function createM3(D) {
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bI);
   gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, IDX, gl.STATIC_DRAW);
   const locP = gl.getAttribLocation(prog, 'aP'), locN = gl.getAttribLocation(prog, 'aN'), locT = gl.getAttribLocation(prog, 'aT');
-  const uM = gl.getUniformLocation(prog, 'uM'), uWhite = gl.getUniformLocation(prog, 'uWhite'), uA = gl.getUniformLocation(prog, 'uA');
+  const uM = gl.getUniformLocation(prog, 'uM'), uWhite = gl.getUniformLocation(prog, 'uWhite'), uA = gl.getUniformLocation(prog, 'uA'), uRed = gl.getUniformLocation(prog, 'uRed');
 
   const tex = gl.createTexture();
   const ready = new Promise((res) => {
@@ -288,6 +288,7 @@ function createM3(D) {
       ]);
       gl.uniformMatrix4fv(uM, false, MAT);
       gl.uniform1f(uWhite, o.white);
+      gl.uniform1f(uRed, o.red || 0);
       gl.uniform1f(uA, o.alpha);
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bI);
       gl.drawElements(gl.TRIANGLES, IDX.length, gl.UNSIGNED_SHORT, 0);
@@ -334,6 +335,7 @@ const cen = (f) => ({ x: f.x, y: f.y - BODY_OFF });
 let player, enemy;
 let bullets = [];
 let effects = [];
+let dmgTexts = [];
 let over = false;
 let frozen = false;
 let time = 0;
@@ -370,6 +372,7 @@ function fire(shooter, angle) {
   shooter.cd = d.reload;
   shooter.face = Math.atan2(Math.cos(angle), Math.sin(angle)); // повернуться в сторону выстрела
   shooter.aimT = 0.4;
+  if (hasAtkAnim(shooter)) { setAnim(shooter, 'attack1', true); shooter.atk = 0; }
   shooter.burst = { angle, left: d.shots, t: 0, react: Math.random() < 0.72 };
   playSound(d.sound); // один раз за атаку
 }
@@ -433,6 +436,7 @@ function damage(target, amount, hx, hy) {
   if (target.dead || over) return;
   target.hp -= amount;
   target.flash = 0.18;
+  dmgTexts.push({ f: target, v: Math.round(amount), red: target === player, t: 0 });
   addEffect(hx, hy, 'hit');
   if (target.hp <= 0) {
     target.hp = 0;
@@ -528,14 +532,19 @@ function aiUpdate(dt) {
 /* ================= АНИМАЦИЯ МОДЕЛЕЙ ================= */
 const TAU = Math.PI * 2;
 function turnTo(a, t, r) { const d = ((t - a + Math.PI * 3) % TAU) - Math.PI; return a + clamp(d, -r, r); }
-function setAnim(f, n) { if (f.cur === n) return; f.prev = f.cur; f.tp = f.tc; f.cur = n; f.tc = 0; f.fade = 0; }
+function atkFrames(f) { const m = [null, window.SHELLY_MODEL, window.NITA_MODEL, window.COLT_MODEL][f.id]; return (m && m.meta.nanim.attack1) || 0; }
+function hasAtkAnim(f) { return atkFrames(f) > 0; }
+function setAnim(f, n, force) { if (f.cur === n && !force) return; f.prev = f.cur; f.tp = f.tc; f.cur = n; f.tc = 0; f.fade = 0; }
 function animUpdate(dt) {
   for (const f of [player, enemy]) {
     const other = f === player ? enemy : player;
     const spd = over ? 0 : Math.hypot(f.vx, f.vy);
     const moving = spd > 20;
-    setAnim(f, moving ? 'walk' : 'idle');
-    f.tc += dt * (moving ? Math.max(0.6, spd / MODEL_K / 22 * 1.1) : 1);
+    const atkDur = hasAtkAnim(f) ? Math.max(atkFrames(f) / 30, 0.3) : 0;
+    const attacking = f.atk !== undefined && f.atk < atkDur && !f.dead;
+    if (attacking) { f.atk += dt; setAnim(f, 'attack1'); }
+    else setAnim(f, moving ? 'walk' : 'idle');
+    f.tc += dt * (!attacking && moving ? Math.max(0.6, spd / MODEL_K / 22 * 1.1) : 1);
     if (f.fade < 1) { f.tp += dt; f.fade = Math.min(1, f.fade + dt / 0.2); }
     if (f.dead) continue;
     let target;
@@ -553,6 +562,8 @@ function update(dt) {
   // эффекты и смерть идут всегда
   for (const e of effects) e.t += dt;
   effects = effects.filter((e) => e.t < e.dur);
+  for (const d of dmgTexts) d.t += dt;
+  dmgTexts = dmgTexts.filter((d) => d.t < 0.8);
   for (const f of [player, enemy]) {
     if (f.flash > 0) f.flash -= dt;
     if (f.dead) f.deathT += dt;
@@ -607,7 +618,7 @@ function update(dt) {
 }
 
 /* ================= ОТРИСОВКА ================= */
-function drawText(text, x, y, font, size) {
+function drawText(text, x, y, font, size, color) {
   ctx.font = size + 'px ' + font;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
@@ -615,7 +626,7 @@ function drawText(text, x, y, font, size) {
   ctx.lineWidth = Math.max(3, size * 0.25);
   ctx.strokeStyle = '#000';
   ctx.strokeText(text, x, y);
-  ctx.fillStyle = '#fff';
+  ctx.fillStyle = color || '#fff';
   ctx.fillText(text, x, y);
 }
 
@@ -645,17 +656,6 @@ function drawFighter(f) {
     alpha = 1 - p * p;
     whiteA = 0.9 * (1 - p);
     if (p >= 1) return;
-  }
-
-  // тень
-  const sh = images['shadow'];
-  if (sh) {
-    const sw = w * 0.9;
-    const shh = sw * sh.height / sh.width;
-    ctx.save();
-    ctx.globalAlpha = alpha;
-    ctx.drawImage(sh, f.x - sw / 2 * sc, f.y - shh * 0.5 * sc, sw * sc, shh * sc);
-    ctx.restore();
   }
 
   const fl = f.flash > 0 ? f.flash / 0.18 : 0;
@@ -693,19 +693,23 @@ function drawShadow3D(f) {
   const fx = deathFx(f);
   if (!fx) return;
   const c = cen(f);
-  const sh = images['shadow'];
-  const sw = MODEL_R * 1.6 * fx.sc;
-  ctx.save();
-  ctx.globalAlpha = fx.alpha;
-  if (sh) {
-    const shh = sw * sh.height / sh.width;
-    ctx.drawImage(sh, c.x - sw / 2, c.y - shh / 2, sw, shh);
-  } else {
-    ctx.globalAlpha = 0.35 * fx.alpha;
-    ctx.fillStyle = '#000';
-    ctx.beginPath(); ctx.arc(c.x, c.y, sw / 2, 0, TAU); ctx.fill();
+  {
+    const R = MODEL_R * 0.68 * fx.sc, g = !f.isEnemy;
+    const rgb = g ? '70,225,90' : '240,60,60', lt = g ? '190,255,170' : '255,170,160';
+    ctx.save();
+    ctx.globalAlpha = fx.alpha;
+    const gr = ctx.createRadialGradient(c.x, c.y, R * 0.2, c.x, c.y, R);
+    gr.addColorStop(0, 'rgba(' + rgb + ',0.10)');
+    gr.addColorStop(0.75, 'rgba(' + rgb + ',0.30)');
+    gr.addColorStop(1, 'rgba(' + rgb + ',0.50)');
+    ctx.fillStyle = gr;
+    ctx.beginPath(); ctx.arc(c.x, c.y, R, 0, TAU); ctx.fill();
+    ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(' + lt + ',0.85)';
+    ctx.beginPath(); ctx.arc(c.x, c.y, R, 0, TAU); ctx.stroke();
+    ctx.lineWidth = 1.5; ctx.strokeStyle = 'rgba(' + lt + ',0.4)';
+    ctx.beginPath(); ctx.arc(c.x, c.y, R * 0.8, 0, TAU); ctx.stroke();
+    ctx.restore();
   }
-  ctx.restore();
 }
 
 function drawFighters3D(list) {
@@ -727,7 +731,7 @@ function drawFighters3D(list) {
         cx: c.x + Math.sin(time * 90) * 4 * fl, cy: c.y, a: f.face,
         cur: f.cur, tc: f.tc, prev: f.prev, tp: f.tp, fade: f.fade,
         sc: fx.sc, sx: 1 + 0.08 * fl, sy: 1 - 0.08 * fl,
-        white: Math.max(fx.whiteA, 0.75 * fl), alpha: fx.alpha
+        white: fx.whiteA, red: 0.6 * fl, alpha: fx.alpha
       });
     }
     ctx.save();
@@ -844,6 +848,16 @@ function render() {
   for (const b of bullets) drawBullet(b);
   for (const f of list) drawBars(f);
   for (const e of effects) drawEffect(e);
+  for (const d of dmgTexts) {
+    const p = d.t / 0.8, f = d.f;
+    const bi = images[f.isEnemy ? 'health_enemy' : 'health'];
+    const barH = bi ? 120 * bi.height / bi.width : 36;
+    const nameY = f.y - f.def.height - 10 - barH - 14; // линия ника
+    ctx.save();
+    ctx.globalAlpha = p < 0.6 ? 1 : 1 - (p - 0.6) / 0.4;
+    drawText(String(d.v), f.x, nameY - 34 - 24 * p, 'Lilita', 40, d.red ? '#ff3b30' : '#ffffff');
+    ctx.restore();
+  }
 
   ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
   drawJoystick();
