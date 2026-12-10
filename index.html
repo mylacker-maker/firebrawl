@@ -1,0 +1,960 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title></title>
+<style>
+  @font-face { font-family: 'Lilita'; src: url('textures/Lilita.ttf'); }
+  @font-face { font-family: 'Pusia';  src: url('textures/Pusia.ttf'); }
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(async () => {
+'use strict';
+try { window.SHELLY_MODEL = await (await fetch('textures/shelly_model.json')).json(); } catch (e) { console.error('Shelly model load failed', e); }
+try { window.COLT_MODEL = await (await fetch('textures/gunslinger_model.json')).json(); window.COLT_MODEL.tex = 'textures/gunslinger_color.png'; } catch (e) { console.error('Colt model load failed', e); }
+try { window.NITA_MODEL = await (await fetch('textures/nita_model.json')).json(); window.NITA_MODEL.tex = 'textures/nita_tex.png'; } catch (e) { console.error('Nita model load failed', e); }
+
+/* ================= ПАРАМЕТРЫ ИЗ ССЫЛКИ ================= */
+const qs = new URLSearchParams(location.search);
+const PLAYER_NAME = (qs.get('name') || 'Player').slice(0, 20);
+let   BRAWLER_ID  = parseInt(qs.get('brawler'), 10);
+let   LVL         = parseInt(qs.get('lvl'), 10);
+if (!(LVL >= 1)) LVL = 1;
+LVL = Math.max(1, Math.min(11, LVL));
+
+/* ================= ТЕКСТУРЫ / БОЙЦЫ ================= */
+const TEX = 'textures/';
+
+// Каждый боец: id -> настройки. Добавляйте новых бойцов сюда.
+const BRAWLERS = {
+  1: {
+    tex: 'shelly',                 // textures/shelly.png
+    bullet: 'shelly_bullet',       // textures/shelly_bullet.png
+    sound: 'shelly',               // textures/shelly.mp3
+    hp: 6500,
+    hpPerLvl: 65,                  // +HP за каждый уровень силы
+    dmg: (lvl) => 890 + 40 * lvl,
+    reload: 1.6,                   // секунды
+    range: 407.2,                  // дальность волны (452.4 - 10%)
+    bulletSpeed: 950,
+    bulletW: 152,                  // ширина спрайта волны (160 - 5%)
+    bulletRadius: 58.9,            // радиус попадания волны
+    shots: 1, burstInterval: 0, spread: 0,
+    height: 150                    // высота бойца на экране
+  },
+  2: {
+    tex: 'nita',
+    bullet: 'bots_bullet',
+    sound: 'nita',
+    hp: 4750,
+    hpPerLvl: 50,
+    dmg: (lvl) => 900 + 65 * lvl,
+    reload: 1.8,
+    range: 384.5,                  // дальность Shelly сейчас - 15%
+    bulletSpeed: 807.5,            // на 15% медленнее Shelly
+    bulletW: 152,                  // как у Shelly
+    bulletRadius: 58.9,
+    shots: 1, burstInterval: 0, spread: 0,
+    height: 150
+  },
+  3: {
+    model: 'colt',                // 3D-модель из gunslinger_model.json
+    tex: 'colt',
+    bullet: 'colt_bullet',
+    sound: 'colt',                 // один раз за одно нажатие атаки
+    hp: 5200,
+    hpPerLvl: 75,
+    dmg: (lvl) => 140 + 10 * lvl,  // урон одного патрона
+    reload: 1.1,
+    range: 520,                    // как была у Shelly раньше
+    bulletSpeed: 1150,
+    bulletW: 64,                   // маленький, но не слишком
+    bulletRadius: 22,
+    shots: 4, burstInterval: 0.075, spread: 0.025,   // очередь из 4 патронов
+    height: 150
+  }
+};
+if (!BRAWLERS[BRAWLER_ID]) BRAWLER_ID = 1;
+const IDS = Object.keys(BRAWLERS).map(Number);
+
+
+/* ================= ЗАГРУЗКА ================= */
+const images = {};
+const tints = {};   // белые силуэты и затемнённые версии
+const sounds = {};
+
+function loadImage(key) {
+  return new Promise((res) => {
+    const img = new Image();
+    img.onload = () => { images[key] = img; res(); };
+    img.onerror = () => res();
+    img.src = TEX + key + '.png';
+  });
+}
+function loadSound(key) {
+  if (sounds[key]) return;
+  const a = new Audio(TEX + key + '.mp3');
+  a.preload = 'auto';
+  sounds[key] = a;
+}
+function playSound(key) {
+  const a = sounds[key];
+  if (!a) return;
+  try {
+    const c = a.cloneNode();
+    c.volume = 0.8;
+    const p = c.play();
+    if (p && p.catch) p.catch(() => {});
+  } catch (e) {}
+}
+function makeTint(img, color) {
+  const c = document.createElement('canvas');
+  c.width = img.width; c.height = img.height;
+  const x = c.getContext('2d');
+  x.drawImage(img, 0, 0);
+  x.globalCompositeOperation = 'source-atop';
+  x.fillStyle = color;
+  x.fillRect(0, 0, c.width, c.height);
+  return c;
+}
+
+/* ================= CANVAS ================= */
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+const WORLD_W = 1280, WORLD_H = 720;
+let S = 1, OX = 0, OY = 0;
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = Math.round(W * DPR);
+  canvas.height = Math.round(H * DPR);
+  S = Math.min(W / WORLD_W, H / WORLD_H);
+  OX = (W - WORLD_W * S) / 2;
+  OY = (H - WORLD_H * S) / 2;
+}
+window.addEventListener('resize', resize);
+resize();
+
+
+/* ================= 3D-МОДЕЛЬ SHELLY (вид строго сверху) ================= */
+const MODEL_K = 11;          // пикселей мира на единицу модели
+const MODEL_R = 6.5 * MODEL_K; // примерный радиус модели сверху
+function createM3(D) {
+  if (!D) return null;
+  const glc = document.createElement('canvas');
+  const gl = glc.getContext('webgl', { antialias: true, alpha: true, premultipliedAlpha: true, preserveDrawingBuffer: true });
+  if (!gl) return null;
+
+  const bf = (s) => { const x = atob(s), u = new Uint8Array(x.length); for (let i = 0; i < x.length; i++) u[i] = x.charCodeAt(i); return u.buffer; };
+  const F = (s) => new Float32Array(bf(s));
+  const P0 = F(D.pos), N0 = F(D.nrm), UV = F(D.uv), J = new Uint8Array(bf(D.j)), WT = F(D.w), IDX = new Uint16Array(bf(D.idx)), IB = F(D.ib);
+  const NB = D.meta.bones.length, PAR = D.meta.parent, NV = P0.length / 3;
+  const AN = { idle: F(D.idle), walk: F(D.walk) }, LEN = D.meta.nanim;
+  const pa = new Float32Array(NB * 10), pb = new Float32Array(NB * 10);
+  const G = new Float32Array(NB * 16), SK = new Float32Array(NB * 16), L = new Float32Array(16);
+  const OP = new Float32Array(NV * 3), ON = new Float32Array(NV * 3);
+
+  function sample(n, t, o) {
+    const A = AN[n], T = LEN[n], f = (t * 30) % T, i0 = Math.floor(f), i1 = (i0 + 1) % T, u = f - i0;
+    for (let i = 0; i < NB; i++) {
+      const a = (i0 * NB + i) * 10, c = (i1 * NB + i) * 10, k = i * 10;
+      const s = A[a] * A[c] + A[a + 1] * A[c + 1] + A[a + 2] * A[c + 2] + A[a + 3] * A[c + 3] < 0 ? -1 : 1;
+      for (let q = 0; q < 10; q++) o[k + q] = A[a + q] * (1 - u) + (q < 4 ? s : 1) * A[c + q] * u;
+    }
+  }
+  function mix(a, b, u, o) {
+    for (let i = 0; i < NB; i++) {
+      const k = i * 10, s = a[k] * b[k] + a[k + 1] * b[k + 1] + a[k + 2] * b[k + 2] + a[k + 3] * b[k + 3] < 0 ? -1 : 1;
+      for (let q = 0; q < 10; q++) o[k + q] = a[k + q] * (1 - u) + (q < 4 ? s : 1) * b[k + q] * u;
+    }
+  }
+  function mul(o, oo, a, ao, b, bo) {
+    for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++)
+      o[oo + r * 4 + c] = a[ao + r * 4] * b[bo + c] + a[ao + r * 4 + 1] * b[bo + 4 + c] + a[ao + r * 4 + 2] * b[bo + 8 + c] + a[ao + r * 4 + 3] * b[bo + 12 + c];
+  }
+  function pose(P) {
+    for (let i = 0; i < NB; i++) {
+      const k = i * 10;
+      let x = P[k], y = P[k + 1], z = P[k + 2], w = P[k + 3];
+      const n = 1 / Math.hypot(x, y, z, w); x *= n; y *= n; z *= n; w *= n;
+      const sx = P[k + 7], sy = P[k + 8], sz = P[k + 9];
+      L.set([(1 - 2 * (y * y + z * z)) * sx, 2 * (x * y - z * w) * sy, 2 * (x * z + y * w) * sz, P[k + 4],
+             2 * (x * y + z * w) * sx, (1 - 2 * (x * x + z * z)) * sy, 2 * (y * z - x * w) * sz, P[k + 5],
+             2 * (x * z - y * w) * sx, 2 * (y * z + x * w) * sy, (1 - 2 * (x * x + y * y)) * sz, P[k + 6], 0, 0, 0, 1]);
+      if (PAR[i] < 0) G.set(L, i * 16); else mul(G, i * 16, G, PAR[i] * 16, L, 0);
+      mul(SK, i * 16, G, i * 16, IB, i * 16);
+    }
+  }
+  function skin(ca, sa) {
+    for (let v = 0; v < NV; v++) {
+      const px = P0[v * 3], py = P0[v * 3 + 1], pz = P0[v * 3 + 2], qx = N0[v * 3], qy = N0[v * 3 + 1], qz = N0[v * 3 + 2];
+      let x = 0, y = 0, z = 0, nx = 0, ny = 0, nz = 0;
+      for (let k = 0; k < 4; k++) {
+        const w = WT[v * 4 + k]; if (!w) continue;
+        const m = J[v * 4 + k] * 16;
+        x += w * (SK[m] * px + SK[m + 1] * py + SK[m + 2] * pz + SK[m + 3]);
+        y += w * (SK[m + 4] * px + SK[m + 5] * py + SK[m + 6] * pz + SK[m + 7]);
+        z += w * (SK[m + 8] * px + SK[m + 9] * py + SK[m + 10] * pz + SK[m + 11]);
+        nx += w * (SK[m] * qx + SK[m + 1] * qy + SK[m + 2] * qz);
+        ny += w * (SK[m + 4] * qx + SK[m + 5] * qy + SK[m + 6] * qz);
+        nz += w * (SK[m + 8] * qx + SK[m + 9] * qy + SK[m + 10] * qz);
+      }
+      const l = 1 / (Math.hypot(nx, ny, nz) || 1);
+      OP[v * 3] = x * ca + z * sa; OP[v * 3 + 1] = y; OP[v * 3 + 2] = -x * sa + z * ca;
+      ON[v * 3] = (nx * ca + nz * sa) * l; ON[v * 3 + 1] = ny * l; ON[v * 3 + 2] = (-nx * sa + nz * ca) * l;
+    }
+  }
+
+  const sh = (t, src) => { const o = gl.createShader(t); gl.shaderSource(o, src); gl.compileShader(o); return o; };
+  const prog = gl.createProgram();
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER,
+    'attribute vec3 aP,aN;attribute vec2 aT;uniform mat4 uM;varying vec3 vN;varying vec2 vT;' +
+    'void main(){vN=aN;vT=aT;gl_Position=uM*vec4(aP,1.);}'));
+  gl.attachShader(prog, sh(gl.FRAGMENT_SHADER,
+    'precision mediump float;uniform sampler2D uTex;uniform float uWhite,uA;varying vec3 vN;varying vec2 vT;' +
+    'void main(){vec3 n=normalize(vN),v=vec3(0.,1.,0.);if(dot(n,v)<0.)n=-n;vec3 c=texture2D(uTex,vT).rgb;' +
+    'float d=max(dot(n,normalize(vec3(.4,.8,.7))),0.),e=max(dot(n,normalize(vec3(-.7,.2,-.4))),0.),r=pow(1.-max(dot(n,v),0.),3.);' +
+    'vec3 col=min(c,vec3(1.))*(.52+.62*d+.18*e)+vec3(.55,.45,.8)*r*.18;col=mix(col,vec3(1.),uWhite);' +
+    'gl_FragColor=vec4(col*uA,uA);}'));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return null;
+
+  const buf = (d, u) => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, d, u || gl.STATIC_DRAW); return b; };
+  const bP = buf(OP, gl.DYNAMIC_DRAW), bN = buf(ON, gl.DYNAMIC_DRAW), bT = buf(UV), bI = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bI);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, IDX, gl.STATIC_DRAW);
+  const locP = gl.getAttribLocation(prog, 'aP'), locN = gl.getAttribLocation(prog, 'aN'), locT = gl.getAttribLocation(prog, 'aT');
+  const uM = gl.getUniformLocation(prog, 'uM'), uWhite = gl.getUniformLocation(prog, 'uWhite'), uA = gl.getUniformLocation(prog, 'uA');
+
+  const tex = gl.createTexture();
+  const ready = new Promise((res) => {
+    const im = new Image();
+    im.onload = () => {
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, im);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      res();
+    };
+    im.onerror = () => res();
+    im.src = D.tex;
+  });
+
+  // уровень пола (нижняя точка в позе покоя)
+  sample('idle', 0, pa); pose(pa); skin(1, 0);
+  let GY = 1e9; for (let v = 0; v < NV; v++) GY = Math.min(GY, OP[v * 3 + 1]);
+
+  const MAT = new Float32Array(16);
+  return {
+    ready,
+    begin() {
+      if (glc.width !== canvas.width || glc.height !== canvas.height) { glc.width = canvas.width; glc.height = canvas.height; }
+      gl.viewport(0, 0, glc.width, glc.height);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.enable(gl.DEPTH_TEST);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.useProgram(prog);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+    },
+    // o: { cx, cy (мир), a (поворот), cur, tc, prev, tp, fade, sc, sx, sy, white, alpha }
+    draw(o) {
+      sample(o.cur, o.tc, pa);
+      if (o.fade < 1 && o.prev) { sample(o.prev, o.tp, pb); const u = o.fade * o.fade * (3 - 2 * o.fade); mix(pb, pa, u, pa); }
+      pose(pa);
+      skin(Math.cos(o.a), Math.sin(o.a));
+      gl.bindBuffer(gl.ARRAY_BUFFER, bP); gl.bufferData(gl.ARRAY_BUFFER, OP, gl.DYNAMIC_DRAW);
+      gl.enableVertexAttribArray(locP); gl.vertexAttribPointer(locP, 3, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, bN); gl.bufferData(gl.ARRAY_BUFFER, ON, gl.DYNAMIC_DRAW);
+      gl.enableVertexAttribArray(locN); gl.vertexAttribPointer(locN, 3, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, bT);
+      gl.enableVertexAttribArray(locT); gl.vertexAttribPointer(locT, 2, gl.FLOAT, false, 0, 0);
+      // Ортографическая камера строго сверху: X модели -> вправо, Z модели -> вниз по экрану, Y -> глубина
+      const k = MODEL_K * o.sc;
+      MAT.set([
+        2 * S * k * o.sx / W, 0, 0, 0,
+        0, 0, -0.06, 0,
+        0, -2 * S * k * o.sy / H, 0, 0,
+        2 * (OX + S * o.cx) / W - 1, 1 - 2 * (OY + S * o.cy) / H, 0.5 + 0.06 * GY, 1
+      ]);
+      gl.uniformMatrix4fv(uM, false, MAT);
+      gl.uniform1f(uWhite, o.white);
+      gl.uniform1f(uA, o.alpha);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bI);
+      gl.drawElements(gl.TRIANGLES, IDX.length, gl.UNSIGNED_SHORT, 0);
+    },
+    canvas: glc
+  };
+}
+
+const M3_SHELLY = createM3(window.SHELLY_MODEL);
+const M3_NITA = createM3(window.NITA_MODEL);
+const M3_COLT = createM3(window.COLT_MODEL);
+
+/* ================= СОСТОЯНИЕ ================= */
+const BODY_R = 38;
+const BODY_OFF = 60; // центр тела выше ног
+// Барьеры только по краям экрана
+function getBounds(f) {
+  const img = images[f.def.tex];
+  const h = f.def.height;
+  const w = img ? h * img.width / img.height : h * 0.7;
+  const minX = -OX / S, maxX = (W - OX) / S;
+  const minY = -OY / S, maxY = (H - OY) / S;
+  return { x1: minX + w / 2 + 4, x2: maxX - w / 2 - 4, y1: minY + h + 80, y2: maxY - 14 };
+}
+
+function rand(a, b) { return a + Math.random() * (b - a); }
+function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+
+function makeFighter(id, lvl, x, y, name, isEnemy) {
+  const def = BRAWLERS[id];
+  return {
+    id, def, lvl, name, isEnemy,
+    x, y, vx: 0, vy: 0,
+    hp: def.hp + def.hpPerLvl * lvl, maxHp: def.hp + def.hpPerLvl * lvl,
+    cd: 0,
+    flash: 0, dead: false, deathT: 0,
+    ai: { t: rand(0.3, 1), strafe: Math.random() < 0.5 ? 1 : -1, pending: false, fireAt: 0 },
+    // анимация 3D-модели
+    face: 0, aimT: 0, cur: 'idle', prev: null, tc: rand(0, 1), tp: 0, fade: 1
+  };
+}
+const cen = (f) => ({ x: f.x, y: f.y - BODY_OFF });
+
+let player, enemy;
+let bullets = [];
+let effects = [];
+let over = false;
+let frozen = false;
+let time = 0;
+
+function enemyLevel() {
+  if (LVL <= 1) return 1;                         // 1 -> у врага тоже 1
+  const r = Math.random();
+  if (r < 0.10) return Math.min(11, LVL + 1);     // небольшой шанс: на 1 сила больше
+  if (r < 0.45) return LVL;                       // такая же сила как у нас
+  return 1 + Math.floor(Math.random() * LVL);     // любой уровень от 1 до нашего
+}
+
+/* ================= БОЙ ================= */
+function spawnBullet(shooter, angle, react) {
+  const d = shooter.def;
+  const c = cen(shooter);
+  bullets.push({
+    x: c.x + Math.cos(angle) * 40,
+    y: c.y + Math.sin(angle) * 40,
+    a: angle,
+    vx: Math.cos(angle) * d.bulletSpeed,
+    vy: Math.sin(angle) * d.bulletSpeed,
+    traveled: 0,
+    owner: shooter,
+    dmg: d.dmg(shooter.lvl),
+    def: d,
+    radius: d.bulletRadius,
+    react
+  });
+}
+
+function fire(shooter, angle) {
+  const d = shooter.def;
+  shooter.cd = d.reload;
+  shooter.face = Math.atan2(Math.cos(angle), Math.sin(angle)); // повернуться в сторону выстрела
+  shooter.aimT = 0.4;
+  shooter.burst = { angle, left: d.shots, t: 0, react: Math.random() < 0.72 };
+  playSound(d.sound); // один раз за атаку
+}
+
+function processBurst(f, dt) {
+  const b = f.burst;
+  if (!b || over) return;
+  b.t -= dt;
+  while (b.left > 0 && b.t <= 0) {
+    const sp = f.def.spread ? rand(-f.def.spread, f.def.spread) : 0;
+    spawnBullet(f, b.angle + sp, b.react);
+    b.left--;
+    b.t += f.def.burstInterval;
+  }
+  if (b.left <= 0) f.burst = null;
+}
+
+function playerAttack() {
+  if (over || player.dead || player.cd > 0) return;
+  const p = cen(player), e = cen(enemy);
+  fire(player, Math.atan2(e.y - p.y, e.x - p.x));
+}
+
+function playResult(key, hash) {
+  let done = false;
+  const finish = () => { if (done) return; done = true; location.hash = hash; };
+  const a = sounds[key];
+  if (!a) { setTimeout(finish, 500); return; }
+  try {
+    a.loop = false;
+    a.currentTime = 0;
+    a.addEventListener('ended', finish);
+    a.addEventListener('error', finish);
+    const p = a.play();
+    if (p && p.catch) p.catch(() => setTimeout(finish, 500));
+  } catch (e) { setTimeout(finish, 500); }
+  setTimeout(finish, 30000); // страховка
+}
+
+let battleOn = false;
+function ensureBattle() {
+  const a = sounds['battle'];
+  if (!a || over || battleOn) return;
+  a.loop = true;
+  a.volume = 0.5;
+  const p = a.play();
+  if (p && p.then) p.then(() => { battleOn = true; }).catch(() => {});
+  else battleOn = true;
+}
+function stopBattle() {
+  const a = sounds['battle'];
+  battleOn = true; // больше не запускать
+  if (a) { try { a.pause(); } catch (e) {} }
+}
+
+function addEffect(x, y, type) {
+  effects.push({ x, y, t: 0, dur: type === 'death' ? 0.5 : 0.25, type });
+}
+
+function damage(target, amount, hx, hy) {
+  if (target.dead || over) return;
+  target.hp -= amount;
+  target.flash = 0.18;
+  addEffect(hx, hy, 'hit');
+  if (target.hp <= 0) {
+    target.hp = 0;
+    target.dead = true;
+    target.deathT = 0;
+    over = true;
+    const c = cen(target);
+    addEffect(c.x, c.y, 'death');
+    stopBattle();
+    setTimeout(() => { frozen = true; }, 500);
+    if (target === player) playResult('lost', '#lost');
+    else playResult('win', '#win');
+  }
+}
+
+/* ================= ИИ ВРАГА ================= */
+function aiUpdate(dt) {
+  const e = enemy, p = player;
+  const ec = cen(e), pc = cen(p);
+  let dx = pc.x - ec.x, dy = pc.y - ec.y;
+  const dist = Math.hypot(dx, dy) || 1;
+  const nx = dx / dist, ny = dy / dist;
+  const px = -ny, py = nx;
+  const range = e.def.range;
+
+  e.ai.t -= dt;
+  if (e.ai.t <= 0) {
+    if (Math.random() < 0.6) e.ai.strafe *= -1;
+    e.ai.t = rand(0.7, 2.0);
+  }
+
+  const pReady = p.cd <= 0.15;
+  const eReady = e.cd <= 0;
+  const hpr = e.hp / e.maxHp;
+
+  let ideal;
+  if (eReady && !pReady)      ideal = range * 0.55;  // игрок перезаряжается — давим
+  else if (eReady && pReady)  ideal = range * 0.82;  // оба готовы — дуэль на краю
+  else if (!eReady && pReady) ideal = range * 1.25;  // мы перезаряжаемся — отходим
+  else                        ideal = range * 0.9;
+  if (hpr < 0.3) ideal += 60;                        // осторожнее при низком здоровье, но бой продолжает
+
+  const radial = clamp((dist - ideal) / 120, -1, 1);
+  let mx = nx * radial + px * e.ai.strafe * 0.8 * (1 - Math.abs(radial) * 0.5);
+  let my = ny * radial + py * e.ai.strafe * 0.8 * (1 - Math.abs(radial) * 0.5);
+
+  // уклонение от волн игрока
+  for (const b of bullets) {
+    if (b.owner !== p || !b.react) continue;
+    const rx = ec.x - b.x, ry = ec.y - b.y;
+    const cs = Math.cos(b.a), sn = Math.sin(b.a);
+    const along = rx * cs + ry * sn;
+    if (along > -20 && along < 430) {
+      const cr = -rx * sn + ry * cs;
+      if (Math.abs(cr) < b.radius + 55) {
+        let side = cr >= 0 ? 1 : -1;
+        mx += -sn * side * 2.2; // уход вбок от траектории волны
+        my += cs * side * 2.2;
+      }
+    }
+  }
+
+  const mag = Math.hypot(mx, my);
+  if (mag > 1) { mx /= mag; my /= mag; }
+
+  const speed = 267.05;
+  const tvx = mx * speed, tvy = my * speed;
+  const k = Math.min(1, dt * 6);
+  e.vx += (tvx - e.vx) * k;
+  e.vy += (tvy - e.vy) * k;
+
+  // стрельба с упреждением
+  if (eReady && dist < range * 0.93) {
+    if (!e.ai.pending) { e.ai.pending = true; e.ai.fireAt = time + rand(0.12, 0.4); }
+    if (e.ai.pending && time >= e.ai.fireAt) {
+      let tt = dist / e.def.bulletSpeed;
+      let ax = pc.x, ay = pc.y;
+      for (let i = 0; i < 2; i++) {
+        ax = pc.x + p.vx * tt * 0.85;
+        ay = pc.y + p.vy * tt * 0.85;
+        tt = Math.hypot(ax - ec.x, ay - ec.y) / e.def.bulletSpeed;
+      }
+      const ang = Math.atan2(ay - ec.y, ax - ec.x) + rand(-0.04, 0.04);
+      fire(e, ang);
+      e.ai.pending = false;
+    }
+  } else if (e.ai.pending && dist > range * 0.97) {
+    e.ai.pending = false;
+  }
+}
+
+
+/* ================= АНИМАЦИЯ МОДЕЛЕЙ ================= */
+const TAU = Math.PI * 2;
+function turnTo(a, t, r) { const d = ((t - a + Math.PI * 3) % TAU) - Math.PI; return a + clamp(d, -r, r); }
+function setAnim(f, n) { if (f.cur === n) return; f.prev = f.cur; f.tp = f.tc; f.cur = n; f.tc = 0; f.fade = 0; }
+function animUpdate(dt) {
+  for (const f of [player, enemy]) {
+    const other = f === player ? enemy : player;
+    const spd = over ? 0 : Math.hypot(f.vx, f.vy);
+    const moving = spd > 20;
+    setAnim(f, moving ? 'walk' : 'idle');
+    f.tc += dt * (moving ? Math.max(0.6, spd / MODEL_K / 22 * 1.1) : 1);
+    if (f.fade < 1) { f.tp += dt; f.fade = Math.min(1, f.fade + dt / 0.2); }
+    if (f.dead) continue;
+    let target;
+    if (f.aimT > 0) { f.aimT -= dt; target = f.face; }
+    else if (moving) target = Math.atan2(f.vx, f.vy);
+    else target = Math.atan2(other.x - f.x, other.y - f.y);
+    f.face = turnTo(f.face, target, dt * 11);
+  }
+}
+
+/* ================= ОБНОВЛЕНИЕ ================= */
+function update(dt) {
+  time += dt;
+
+  // эффекты и смерть идут всегда
+  for (const e of effects) e.t += dt;
+  effects = effects.filter((e) => e.t < e.dur);
+  for (const f of [player, enemy]) {
+    if (f.flash > 0) f.flash -= dt;
+    if (f.dead) f.deathT += dt;
+  }
+  animUpdate(dt);
+  if (over) return;
+
+  // игрок
+  let mx = input.mx, my = input.my;
+  const k = input.keys;
+  if (k['a'] || k['arrowleft'])  mx -= 1;
+  if (k['d'] || k['arrowright']) mx += 1;
+  if (k['w'] || k['arrowup'])    my -= 1;
+  if (k['s'] || k['arrowdown'])  my += 1;
+  const m = Math.hypot(mx, my);
+  if (m > 1) { mx /= m; my /= m; }
+  const ps = 305.2;
+  player.vx = mx * ps; player.vy = my * ps;
+
+  if (player.cd > 0) player.cd = Math.max(0, player.cd - dt);
+  if (enemy.cd > 0)  enemy.cd  = Math.max(0, enemy.cd - dt);
+
+  aiUpdate(dt);
+
+  for (const f of [player, enemy]) {
+    f.x += f.vx * dt;
+    f.y += f.vy * dt;
+    const B = getBounds(f);
+    if (f.x < B.x1) { f.x = B.x1; if (f.vx < 0) f.vx = 0; }
+    if (f.x > B.x2) { f.x = B.x2; if (f.vx > 0) f.vx = 0; }
+    if (f.y < B.y1) { f.y = B.y1; if (f.vy < 0) f.vy = 0; }
+    if (f.y > B.y2) { f.y = B.y2; if (f.vy > 0) f.vy = 0; }
+  }
+
+  // очереди выстрелов
+  for (const f of [player, enemy]) processBurst(f, dt);
+
+  // пули
+  for (const b of bullets) {
+    const step = b.def.bulletSpeed * dt;
+    b.x += b.vx * dt; b.y += b.vy * dt;
+    b.traveled += step;
+    const target = b.owner === player ? enemy : player;
+    const tc = cen(target);
+    if (!over && !target.dead && Math.hypot(tc.x - b.x, tc.y - b.y) < b.radius + BODY_R) {
+      b.dead = true;
+      damage(target, b.dmg, tc.x, tc.y);
+    }
+    if (b.traveled >= b.def.range) b.dead = true;
+  }
+  bullets = bullets.filter((b) => !b.dead);
+}
+
+/* ================= ОТРИСОВКА ================= */
+function drawText(text, x, y, font, size) {
+  ctx.font = size + 'px ' + font;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.lineJoin = 'round';
+  ctx.lineWidth = Math.max(3, size * 0.25);
+  ctx.strokeStyle = '#000';
+  ctx.strokeText(text, x, y);
+  ctx.fillStyle = '#fff';
+  ctx.fillText(text, x, y);
+}
+
+function drawBackground() {
+  const bg = images['bg'];
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  if (bg) {
+    const sc = Math.max(W / bg.width, H / bg.height);
+    const w = bg.width * sc, h = bg.height * sc;
+    ctx.drawImage(bg, (W - w) / 2, (H - h) / 2, w, h);
+  } else {
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, W, H);
+  }
+}
+
+function drawFighter(f) {
+  const img = images[f.def.tex];
+  if (!img) return;
+  const h = f.def.height;
+  const w = h * img.width / img.height; // без растяжения
+
+  let sc = 1, alpha = 1, whiteA = 0;
+  if (f.dead) {
+    const p = clamp(f.deathT / 0.45, 0, 1);
+    sc = p < 0.25 ? 1 + p * 1.2 : 1.3 * (1 - (p - 0.25) / 0.75);
+    alpha = 1 - p * p;
+    whiteA = 0.9 * (1 - p);
+    if (p >= 1) return;
+  }
+
+  // тень
+  const sh = images['shadow'];
+  if (sh) {
+    const sw = w * 0.9;
+    const shh = sw * sh.height / sh.width;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.drawImage(sh, f.x - sw / 2 * sc, f.y - shh * 0.5 * sc, sw * sc, shh * sc);
+    ctx.restore();
+  }
+
+  const fl = f.flash > 0 ? f.flash / 0.18 : 0;
+  const sx = 1 + 0.08 * fl, sy = 1 - 0.08 * fl;
+  const shake = Math.sin(time * 90) * 4 * fl;
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.translate(f.x + shake, f.y);
+  ctx.scale(sx * sc, sy * sc);
+  ctx.drawImage(img, -w / 2, -h, w, h);
+  const white = tints[f.def.tex + '_white'];
+  const wa = Math.max(whiteA, 0.75 * fl);
+  if (white && wa > 0) {
+    ctx.globalAlpha = wa * alpha;
+    ctx.drawImage(white, -w / 2, -h, w, h);
+  }
+  ctx.restore();
+}
+
+
+function deathFx(f) {
+  let sc = 1, alpha = 1, whiteA = 0;
+  if (f.dead) {
+    const p = clamp(f.deathT / 0.45, 0, 1);
+    sc = p < 0.25 ? 1 + p * 1.2 : 1.3 * (1 - (p - 0.25) / 0.75);
+    alpha = 1 - p * p;
+    whiteA = 0.9 * (1 - p);
+    if (p >= 1) return null;
+  }
+  return { sc, alpha, whiteA };
+}
+
+function drawShadow3D(f) {
+  const fx = deathFx(f);
+  if (!fx) return;
+  const c = cen(f);
+  const sh = images['shadow'];
+  const sw = MODEL_R * 1.6 * fx.sc;
+  ctx.save();
+  ctx.globalAlpha = fx.alpha;
+  if (sh) {
+    const shh = sw * sh.height / sh.width;
+    ctx.drawImage(sh, c.x - sw / 2, c.y - shh / 2, sw, shh);
+  } else {
+    ctx.globalAlpha = 0.35 * fx.alpha;
+    ctx.fillStyle = '#000';
+    ctx.beginPath(); ctx.arc(c.x, c.y, sw / 2, 0, TAU); ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawFighters3D(list) {
+  const batches = [
+    { renderer: M3_SHELLY, fighters: list.filter(f => f.id === 1) },
+    { renderer: M3_NITA, fighters: list.filter(f => f.id === 2) },
+    { renderer: M3_COLT, fighters: list.filter(f => f.id === 3) }
+  ];
+  for (const batch of batches) {
+    const renderer = batch.renderer;
+    if (!renderer || !batch.fighters.length) continue;
+    renderer.begin();
+    for (const f of batch.fighters) {
+      const fx = deathFx(f);
+      if (!fx) continue;
+      const fl = f.flash > 0 ? f.flash / 0.18 : 0;
+      const c = cen(f);
+      renderer.draw({
+        cx: c.x + Math.sin(time * 90) * 4 * fl, cy: c.y, a: f.face,
+        cur: f.cur, tc: f.tc, prev: f.prev, tp: f.tp, fade: f.fade,
+        sc: fx.sc, sx: 1 + 0.08 * fl, sy: 1 - 0.08 * fl,
+        white: Math.max(fx.whiteA, 0.75 * fl), alpha: fx.alpha
+      });
+    }
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(renderer.canvas, 0, 0);
+    ctx.restore();
+  }
+}
+
+function drawBars(f) {
+  if (f.dead) return;
+  const img = images[f.isEnemy ? 'health_enemy' : 'health'];
+  const h = f.def.height;
+  let barW = 120, barH = 36;
+  if (img) barH = barW * img.height / img.width;
+  const bx = f.x, by = f.y - h - 10 - barH / 2;
+  if (img) ctx.drawImage(img, bx - barW / 2, by - barH / 2, barW, barH);
+  drawText(String(Math.ceil(f.hp)), bx, by + 1, 'Lilita', Math.round(barH * 0.42));
+  drawText(f.name, bx, by - barH / 2 - 14, 'Pusia', 22);
+}
+
+function drawBullet(b) {
+  const img = images[b.def.bullet];
+  if (!img) return;
+  const w = b.def.bulletW;
+  const h = w * img.height / img.width;
+  const left = 1 - b.traveled / b.def.range;
+  ctx.save();
+  ctx.globalAlpha = clamp(left * 3, 0, 1);
+  ctx.translate(b.x, b.y);
+  ctx.rotate(b.a);
+  ctx.drawImage(img, -w / 2, -h / 2, w, h);
+  ctx.restore();
+}
+
+function drawEffect(e) {
+  const p = e.t / e.dur;
+  ctx.save();
+  ctx.strokeStyle = '#fff';
+  if (e.type === 'hit') {
+    // ударная волна + вспышка
+    ctx.globalAlpha = (1 - p) * 0.9;
+    ctx.lineWidth = 10 * (1 - p) + 1;
+    ctx.beginPath();
+    ctx.arc(e.x, e.y, 20 + 55 * p, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.globalAlpha = (1 - p) * (1 - p) * 0.7;
+    ctx.fillStyle = '#fff';
+    ctx.beginPath();
+    ctx.arc(e.x, e.y, 28 * (1 - p * 0.5), 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    // смерть: двойная ударная волна
+    ctx.globalAlpha = (1 - p) * 0.95;
+    ctx.lineWidth = 16 * (1 - p) + 2;
+    ctx.beginPath();
+    ctx.arc(e.x, e.y, 30 + 170 * p, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.lineWidth = 8 * (1 - p) + 1;
+    ctx.beginPath();
+    ctx.arc(e.x, e.y, 15 + 100 * p, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.globalAlpha = (1 - p) * (1 - p) * 0.8;
+    ctx.fillStyle = '#fff';
+    ctx.beginPath();
+    ctx.arc(e.x, e.y, 60 * (1 - p), 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function btnGeom() {
+  const r = Math.min(W, H) * 0.12;
+  return { r, cx: W - r - W * 0.04, cy: H - r - H * 0.06 };
+}
+
+function drawAttackButton() {
+  const img = images['attack'];
+  if (!img) return;
+  const g = btnGeom();
+  const size = g.r * 2;
+  const w = size, h = size * img.height / img.width; // пропорции сохраняем
+  const x = g.cx - w / 2, y = g.cy - h / 2;
+  const reload = player.def.reload;
+  const progress = player.cd <= 0 ? 1 : 1 - player.cd / reload;
+
+  if (progress >= 1) {
+    ctx.drawImage(img, x, y, w, h);
+    return;
+  }
+  const dark = tints['attack_dark'];
+  ctx.drawImage(dark || img, x, y, w, h);
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(g.cx, g.cy);
+  ctx.arc(g.cx, g.cy, Math.max(w, h), -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * progress);
+  ctx.closePath();
+  ctx.clip();
+  ctx.drawImage(img, x, y, w, h);
+  ctx.restore();
+}
+
+function render() {
+  drawBackground();
+
+  ctx.setTransform(DPR * S, 0, 0, DPR * S, DPR * OX, DPR * OY);
+  const list = [player, enemy].sort((a, b) => a.y - b.y);
+  if (M3_SHELLY || M3_NITA || M3_COLT) {
+    for (const f of list) drawShadow3D(f);
+    drawFighters3D(list);
+  } else {
+    for (const f of list) drawFighter(f);
+  }
+  for (const b of bullets) drawBullet(b);
+  for (const f of list) drawBars(f);
+  for (const e of effects) drawEffect(e);
+
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  drawJoystick();
+  drawAttackButton();
+}
+
+/* ================= ДЖОЙСТИК ================= */
+function joyR() { return Math.min(W, H) * 0.13; }
+function joyIdle() { const r = joyR(); return { x: r + W * 0.05, y: H - r - H * 0.08 }; }
+let joy = null; // {id, cx, cy, kx, ky}
+
+function drawJoystick() {
+  const R = joyR();
+  const c = joy ? { x: joy.cx, y: joy.cy } : joyIdle();
+  const k = joy ? { x: joy.kx, y: joy.ky } : c;
+  const base = images['joystick'];
+  const knob = images['stick'];
+  ctx.save();
+
+  // Основание и подвижная часть — PNG из textures/.
+  if (base) ctx.drawImage(base, c.x - R, c.y - R, R * 2, R * 2);
+  if (knob) {
+    const size = R * 0.84;
+    ctx.drawImage(knob, k.x - size / 2, k.y - size / 2, size, size);
+  }
+  ctx.restore();
+}
+
+/* ================= ВВОД ================= */
+const input = { mx: 0, my: 0, keys: {} };
+
+canvas.addEventListener('pointerdown', (e) => {
+  if (frozen) return;
+  ensureBattle();
+  const g = btnGeom();
+  if (Math.hypot(e.clientX - g.cx, e.clientY - g.cy) <= g.r * 1.15) {
+    playerAttack();
+    return;
+  }
+  if (e.clientX < W * 0.6 && !joy) {
+    joy = { id: e.pointerId, cx: e.clientX, cy: e.clientY, kx: e.clientX, ky: e.clientY };
+    canvas.setPointerCapture(e.pointerId);
+  }
+});
+canvas.addEventListener('pointermove', (e) => {
+  if (!joy || joy.id !== e.pointerId) return;
+  const R = joyR(), maxR = R * 0.75;
+  let dx = e.clientX - joy.cx, dy = e.clientY - joy.cy;
+  const d = Math.hypot(dx, dy);
+  if (d > maxR) { dx = dx / d * maxR; dy = dy / d * maxR; }
+  joy.kx = joy.cx + dx; joy.ky = joy.cy + dy;
+  const m = Math.hypot(dx, dy);
+  if (m < R * 0.08) { input.mx = 0; input.my = 0; return; }
+  input.mx = dx / maxR; input.my = dy / maxR;
+});
+function endJoy(e) {
+  if (joy && joy.id === e.pointerId) { joy = null; input.mx = 0; input.my = 0; }
+}
+canvas.addEventListener('pointerup', endJoy);
+canvas.addEventListener('pointercancel', endJoy);
+window.addEventListener('keydown', (e) => {
+  ensureBattle();
+  const k = e.key.toLowerCase();
+  input.keys[k] = true;
+  if (k === ' ' && !frozen) { e.preventDefault(); playerAttack(); }
+});
+window.addEventListener('keyup', (e) => { input.keys[e.key.toLowerCase()] = false; });
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+/* ================= СТАРТ ================= */
+let last = 0;
+function loop(ts) {
+  const dt = Math.min(0.05, (ts - last) / 1000 || 0);
+  last = ts;
+  update(dt);
+  render();
+  if (!frozen) requestAnimationFrame(loop);
+}
+
+async function start() {
+  const enemyId = IDS[Math.floor(Math.random() * IDS.length)];
+  player = makeFighter(BRAWLER_ID, LVL, 260, 470, PLAYER_NAME, false);
+  enemy  = makeFighter(enemyId, enemyLevel(), WORLD_W - 260, 470,
+            'Бот', true);
+  player.face = Math.atan2(enemy.x - player.x, enemy.y - player.y);
+  enemy.face  = Math.atan2(player.x - enemy.x, player.y - enemy.y);
+
+  const keys = ['bg', 'shadow', 'health', 'health_enemy', 'attack', 'joystick', 'stick'];
+  for (const id of IDS) {
+    keys.push(BRAWLERS[id].tex, BRAWLERS[id].bullet);
+    loadSound(BRAWLERS[id].sound);
+  }
+  loadSound('battle'); loadSound('win'); loadSound('lost');
+  const fonts = [
+    document.fonts ? document.fonts.load('20px Lilita') : null,
+    document.fonts ? document.fonts.load('20px Pusia') : null
+  ].filter(Boolean);
+
+  await Promise.all([...keys.map(loadImage), ...fonts.map((p) => p.catch(() => {})), M3_SHELLY ? M3_SHELLY.ready : null, M3_NITA ? M3_NITA.ready : null, M3_COLT ? M3_COLT.ready : null]);
+
+  for (const id of IDS) {
+    const t = BRAWLERS[id].tex;
+    if (images[t]) tints[t + '_white'] = makeTint(images[t], '#ffffff');
+  }
+  if (images['attack']) tints['attack_dark'] = makeTint(images['attack'], 'rgba(0,0,0,0.6)');
+
+  ensureBattle();
+  requestAnimationFrame((ts) => { last = ts; loop(ts); });
+}
+start();
+})();
+</script>
+</body>
+</html>
