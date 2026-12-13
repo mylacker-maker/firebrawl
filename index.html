@@ -756,8 +756,9 @@ function drawText(text, x, y, font, size, color) {
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.lineJoin = 'round';
-  ctx.lineWidth = Math.max(3, size * 0.25);
+  ctx.lineWidth = Math.max(2.5, size * 0.18);
   ctx.strokeStyle = '#000';
+  ctx.strokeText(text, x, y + Math.max(1.5, size * 0.08)); // вторая обводка чуть ниже
   ctx.strokeText(text, x, y);
   ctx.fillStyle = color || '#fff';
   ctx.fillText(text, x, y);
@@ -1058,14 +1059,16 @@ function drawFighters3D(list) {
 
 function drawBars(f) {
   if (f.dead) return;
-  const img = images[f.isEnemy ? 'health_enemy' : 'health'];
-  const h = f.def.height;
-  let barW = 120, barH = 36;
-  if (img) barH = barW * img.height / img.width;
-  const bx = f.x, by = f.y - h - 10 - barH / 2;
-  if (img) ctx.drawImage(img, bx - barW / 2, by - barH / 2, barW, barH);
-  drawText(String(Math.ceil(f.hp)), bx, by + 1, 'Lilita', Math.round(barH * 0.42));
-  drawText(f.name, bx, by - barH / 2 - 14, 'Pusia', 22);
+  const w = 106, h = 29, x = f.x - w / 2, y = f.y - f.def.height - 10 - h;
+  const k = clamp(f.hp / f.maxHp, 0, 1);
+  const col = f.isEnemy || k <= 0.3 ? ['#ff2a18', '#ff6a55'] : k <= 0.65 ? ['#a9e01c', '#e4ee55'] : ['#43e032', '#9af57e'];
+  rr(ctx, x, y, w, h, 10, '#1d1c3a');
+  rr(ctx, x + 2, y + 2, w - 4, h - 4, 8, '#3a3260');
+  const iw = w - 8, ih = h - 8, fw = Math.max(ih, iw * k); // минимум — кружок
+  rr(ctx, x + 4, y + 4, fw, ih, ih / 2, col[0]);
+  if (fw > ih * 1.5) rr(ctx, x + 9, y + 6, fw - 10, ih * 0.35, ih * 0.17, col[1]);
+  drawText(String(Math.ceil(f.hp)), f.x, y + 1, 'Lilita', 23);
+  drawText(f.name, f.x, y - 28, 'Pusia', 24, f.isEnemy ? '#ff4a3d' : '#1fea45');
 }
 
 function drawBullet(b) {
@@ -1165,9 +1168,7 @@ function render() {
   for (const e of effects) drawEffect(e);
   for (const d of dmgTexts) {
     const p = d.t / 0.8, f = d.f;
-    const bi = images[f.isEnemy ? 'health_enemy' : 'health'];
-    const barH = bi ? 120 * bi.height / bi.width : 36;
-    const nameY = f.y - f.def.height - 10 - barH - 14; // линия ника
+    const nameY = f.y - f.def.height - 66; // линия ника
     ctx.save();
     ctx.globalAlpha = p < 0.6 ? 1 : 1 - (p - 0.6) / 0.4;
     drawText(String(d.v), f.x, nameY - 34 - 24 * p, 'Lilita', 40, d.red ? '#ff3b30' : '#ffffff');
@@ -1273,7 +1274,7 @@ async function start() {
     player.face = Math.PI;
   }
 
-  const keys = ['shadow', 'health', 'health_enemy', 'attack', 'joystick', 'stick'];
+  const keys = ['shadow', 'attack', 'joystick', 'stick'];
   for (const id of IDS) {
     keys.push(BRAWLERS[id].tex, BRAWLERS[id].bullet);
     loadSound(BRAWLERS[id].sound);
