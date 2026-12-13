@@ -1179,9 +1179,9 @@ function render() {
   drawAttackButton();
   if (MODE === 2) {
     const size = Math.max(16, Math.min(W, H) * 0.055);
-    ctx.font = size + 'px Lilita';
+    ctx.font = size + 'px Pusia';
     const text = 'Осталось бойцов: ' + alive().length;
-    drawText(text, 24 + ctx.measureText(text).width / 2, 14 + size / 2, 'Lilita', size);
+    drawText(text, 24 + ctx.measureText(text).width / 2, 14 + size / 2, 'Pusia', size);
   }
 }
 
