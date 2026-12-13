@@ -1276,8 +1276,8 @@ let NET = null, netErr = '';
 function owns(f) {
   return !NET || f === player || (NET.host === NET.me && (f.bot || NET.gone.includes(f.slot)));
 }
-async function post(path, data) {
-  const c = new AbortController(), t = setTimeout(() => c.abort(), 3000);
+async function post(path, data, ms = 6000) {
+  const c = new AbortController(), t = setTimeout(() => c.abort(), ms);
   try {
     const r = await fetch(NET.url + path, { method: 'POST', body: JSON.stringify(data), signal: c.signal });
     if (!r.ok) throw new Error(r.status);
@@ -1292,9 +1292,10 @@ async function connect() {
     if (typeof url !== 'string') throw new Error(url && url.error ? url.error : 'в /server пусто');
     step = url.replace(/^https?:\/\//, '') + '/mm/join';
     NET = { url: url.replace(/\/$/, ''), since: 0, ev: [], gone: [], host: 0 };
-    const j = await post('/mm/join', { mode: MODE, name: PLAYER_NAME, brawler: BRAWLER_ID, lvl: LVL });
+    const me = { mode: MODE, name: PLAYER_NAME, brawler: BRAWLER_ID, lvl: LVL };
+    const j = await post('/mm/join', me, 9000).catch(() => post('/mm/join', me, 9000)); // вторая попытка
     Object.assign(NET, j);
-  } catch (e) { NET = null; netErr = step + ': ' + e.message; } // играем с ботами
+  } catch (e) { NET = null; netErr = step + ': ' + (e.name === 'AbortError' ? 'нет ответа' : e.message); } // играем с ботами
 }
 async function sync() {
   const st = {}, ev = NET.ev.splice(0), quit = over;
@@ -1323,7 +1324,7 @@ async function netLoop() {
   if (!over) setTimeout(netLoop, 80); else sync(); // последнее сообщение: вышел
 }
 async function lobby() {
-  const end = performance.now() + 10000;
+  let end = performance.now() + 10000;
   const joined = connect();
   let left = 10, n = 1, timer = 0;
   const draw = () => {
@@ -1336,6 +1337,7 @@ async function lobby() {
   };
   timer = setInterval(draw, 100);
   await joined;
+  if (NET) end = performance.now() + 10000; // отсчёт с момента входа
   while (true) {
     if (NET) { const r = await sync(); if (r) { n = r.players.length; left = r.left; } }
     if (!NET || !NET.players) left = (end - performance.now()) / 1000;
@@ -1398,4 +1400,4 @@ start();
 })();
 </script>
 </body>
-  </html>
+</html>
