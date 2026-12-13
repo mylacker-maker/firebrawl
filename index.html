@@ -1279,7 +1279,10 @@ function owns(f) {
 async function post(path, data, ms = 6000) {
   const c = new AbortController(), t = setTimeout(() => c.abort(), ms);
   try {
-    const r = await fetch(NET.url + path, { method: 'POST', body: JSON.stringify(data), signal: c.signal });
+    const body = JSON.stringify(data);
+    const r = NET.get
+      ? await fetch(NET.url + path + '?d=' + encodeURIComponent(body) + '&_=' + Math.random(), { cache: 'no-store', signal: c.signal })
+      : await fetch(NET.url + path, { method: 'POST', body, signal: c.signal });
     if (!r.ok) throw new Error(r.status);
     return await r.json();
   } finally { clearTimeout(t); }
@@ -1293,7 +1296,7 @@ async function connect() {
     step = url.replace(/^https?:\/\//, '') + '/mm/join';
     NET = { url: url.replace(/\/$/, ''), since: 0, ev: [], gone: [], host: 0 };
     const me = { mode: MODE, name: PLAYER_NAME, brawler: BRAWLER_ID, lvl: LVL };
-    const j = await post('/mm/join', me, 9000).catch(() => post('/mm/join', me, 9000)); // вторая попытка
+    const j = await post('/mm/join', me, 9000).catch(() => { NET.get = true; return post('/mm/join', me, 9000); }); // POST не прошёл — пробуем GET
     Object.assign(NET, j);
   } catch (e) { NET = null; netErr = step + ': ' + (e.name === 'AbortError' ? 'нет ответа' : e.message); } // играем с ботами
 }
