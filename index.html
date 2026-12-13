@@ -82,6 +82,7 @@ const BRAWLERS = {
 };
 if (!BRAWLERS[BRAWLER_ID]) BRAWLER_ID = 1;
 const IDS = Object.keys(BRAWLERS).map(Number);
+const MODE = qs.get('mode') === '1' ? 1 : 2; // без ключа — режим 2
 
 
 /* ================= ЗАГРУЗКА ================= */
@@ -132,13 +133,11 @@ const WORLD_W = 1280, WORLD_H = 720;
 let S = 1, OX = 0, OY = 0;
 
 function resize() {
-  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  DPR = Math.min(window.devicePixelRatio || 1, MODE === 2 ? 1.5 : 2);
   W = window.innerWidth; H = window.innerHeight;
   canvas.width = Math.round(W * DPR);
   canvas.height = Math.round(H * DPR);
-  S = Math.min(W / WORLD_W, H / WORLD_H);
-  OX = (W - WORLD_W * S) / 2;
-  OY = (H - WORLD_H * S) / 2;
+  S = Math.max(W, H) / 1350; // OX/OY задаёт камера
 }
 window.addEventListener('resize', resize);
 resize();
@@ -304,14 +303,79 @@ const M3_COLT = createM3(window.COLT_MODEL);
 /* ================= СОСТОЯНИЕ ================= */
 const BODY_R = 38;
 const BODY_OFF = 60; // центр тела выше ног
-// Барьеры только по краям экрана
-function getBounds(f) {
-  const img = images[f.def.tex];
-  const h = f.def.height;
-  const w = img ? h * img.width / img.height : h * 0.7;
-  const minX = -OX / S, maxX = (W - OX) / S;
-  const minY = -OY / S, maxY = (H - OY) / S;
-  return { x1: minX + w / 2 + 4, x2: maxX - w / 2 - 4, y1: minY + h + 80, y2: maxY - 14 };
+/* ================= КАРТА ================= */
+const T = 75, HW = 32, WR = 34;           // клетка, высота стены, радиус тела для стен
+const HALF = [
+  '####################',
+  '#..................#',
+  '#..................#',
+  '#..##..........##..#',
+  '#..#............#..#',
+  '#.......####.......#',
+  '#..................#',
+  '####............####',
+  '#.......#..#.......#',
+  '#.......#..#.......#',
+  '#...##........##...#',
+  '#..................#',
+  '#.....###..###.....#'
+];
+const N2 = 48; // сторона квадратной карты режима 2
+function bigMap() {
+  const g = [...Array(N2)].map((_, r) => [...Array(N2)].map((_, c) => (c === 0 || r === 0 || c === N2 - 1 || r === N2 - 1) ? '#' : '.'));
+  const shapes = [[], ['0000', '0001'], ['11', '11'].map((v) => v), ['1111', '1000', '1000'], ['0110', '0110', '0110'], ['1001', '1111'], ['0100', '1110', '0100']];
+  shapes[1] = ['1111'];
+  for (let by = 0; by < 8; by++) for (let bx = 0; bx < 8; bx++) {
+    if ((bx === 3 || bx === 4) && (by === 3 || by === 4) && Math.random() < 0.5) continue;
+    let sh = shapes[Math.floor(Math.random() * shapes.length)];
+    if (Math.random() < 0.5) sh = sh.slice().reverse();
+    sh.forEach((row, y) => [...row].forEach((v, x) => { if (v === '1') g[by * 6 + 1 + y][bx * 6 + 1 + x] = '#'; }));
+  }
+  return g;
+}
+// 10 стартовых точек по краям квадрата, первая — наша (снизу по центру)
+const SPAWNS = [[24, 43], [10, 43], [4, 32], [4, 15], [10, 4], [24, 4], [37, 4], [43, 15], [43, 32], [37, 43]];
+const MAP = MODE === 1 ? HALF.concat(HALF.slice().reverse()) : (() => {
+  const g = bigMap();
+  for (const [c, r] of SPAWNS) for (let y = -1; y <= 1; y++) for (let x = -1; x <= 1; x++) g[r + y][c + x] = '.';
+  return g.map((row) => row.join(''));
+})();
+const COLS = MAP[0].length, ROWS = MAP.length, MW = COLS * T, MH = ROWS * T;
+const solid = (c, r) => c < 0 || r < 0 || c >= COLS || r >= ROWS || MAP[r][c] === '#';
+const solidAt = (x, y) => solid(Math.floor(x / T), Math.floor(y / T));
+function getBounds() { return { x1: T, x2: MW - T, y1: T + BODY_OFF, y2: MH - T + BODY_OFF }; }
+
+// выталкивание круга бойца из стен
+function collide(f) {
+  const cx = Math.floor(f.x / T), cy = Math.floor((f.y - BODY_OFF) / T);
+  for (let r = cy - 1; r <= cy + 1; r++) for (let c = cx - 1; c <= cx + 1; c++) {
+    if (!solid(c, r)) continue;
+    const y = f.y - BODY_OFF;
+    const dx = f.x - clamp(f.x, c * T, c * T + T), dy = y - clamp(y, r * T, r * T + T);
+    const d = Math.hypot(dx, dy);
+    if (d > 0 && d < WR) { f.x += dx / d * (WR - d); f.y += dy / d * (WR - d); }
+  }
+}
+function sees(a, b) {
+  const n = Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / 15);
+  for (let i = 1; i < n; i++) if (solidAt(a.x + (b.x - a.x) * i / n, a.y + (b.y - a.y) * i / n)) return false;
+  return true;
+}
+// следующий шаг в обход стен (поиск в ширину от цели)
+function pathDir(from, to) {
+  const id = (p) => Math.floor(p.y / T) * COLS + Math.floor(p.x / T);
+  const start = id(from), goal = id(to), prev = new Map([[goal, goal]]), q = [goal];
+  for (let i = 0; i < q.length && !prev.has(start); i++) {
+    const c = q[i] % COLS, r = Math.floor(q[i] / COLS);
+    for (const [a, b] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const n = (r + b) * COLS + c + a;
+      if (!solid(c + a, r + b) && !prev.has(n)) { prev.set(n, q[i]); q.push(n); }
+    }
+  }
+  const n = prev.has(start) ? prev.get(start) : goal;
+  const dx = (n % COLS + 0.5) * T - from.x, dy = (Math.floor(n / COLS) + 0.5) * T - from.y;
+  const d = Math.hypot(dx, dy) || 1;
+  return { x: dx / d, y: dy / d };
 }
 
 function rand(a, b) { return a + Math.random() * (b - a); }
@@ -325,14 +389,16 @@ function makeFighter(id, lvl, x, y, name, isEnemy) {
     hp: def.hp + def.hpPerLvl * lvl, maxHp: def.hp + def.hpPerLvl * lvl,
     cd: 0,
     flash: 0, dead: false, deathT: 0,
-    ai: { t: rand(0.3, 1), strafe: Math.random() < 0.5 ? 1 : -1, pending: false, fireAt: 0 },
+    fogT: 0,
+    ai: { tgt: null, think: rand(0, 0.3), dir: null, t: rand(0.3, 1), strafe: Math.random() < 0.5 ? 1 : -1, pending: false, fireAt: 0 },
     // анимация 3D-модели
     face: 0, aimT: 0, cur: 'idle', prev: null, tc: rand(0, 1), tp: 0, fade: 1
   };
 }
 const cen = (f) => ({ x: f.x, y: f.y - BODY_OFF });
 
-let player, enemy;
+let player;
+let fighters = [];
 let bullets = [];
 let effects = [];
 let dmgTexts = [];
@@ -374,7 +440,7 @@ function fire(shooter, angle) {
   shooter.aimT = 0.4;
   if (hasAtkAnim(shooter)) { setAnim(shooter, 'attack1', true); shooter.atk = 0; }
   shooter.burst = { angle, left: d.shots, t: 0, react: Math.random() < 0.72 };
-  playSound(d.sound); // один раз за атаку
+  if (shooter === player || Math.hypot(shooter.x - player.x, shooter.y - player.y) < 700) playSound(d.sound);
 }
 
 function processBurst(f, dt) {
@@ -392,8 +458,10 @@ function processBurst(f, dt) {
 
 function playerAttack() {
   if (over || player.dead || player.cd > 0) return;
-  const p = cen(player), e = cen(enemy);
-  fire(player, Math.atan2(e.y - p.y, e.x - p.x));
+  const p = cen(player), t = nearest(player, true);
+  const e = t && cen(t);
+  const aim = e && (MODE === 1 || Math.hypot(e.x - p.x, e.y - p.y) < player.def.range * 1.3);
+  fire(player, aim ? Math.atan2(e.y - p.y, e.x - p.x) : Math.atan2(Math.cos(player.face), Math.sin(player.face)));
 }
 
 function playResult(key, hash) {
@@ -439,22 +507,55 @@ function damage(target, amount, hx, hy) {
   dmgTexts.push({ f: target, v: Math.round(amount), red: target === player, t: 0 });
   addEffect(hx, hy, 'hit');
   if (target.hp <= 0) {
+    const place = alive().length; // место погибшего
     target.hp = 0;
     target.dead = true;
     target.deathT = 0;
-    over = true;
     const c = cen(target);
     addEffect(c.x, c.y, 'death');
+    const left = alive().length;
+    if (target !== player && !(left === 1 && !player.dead)) return;
+    over = true;
     stopBattle();
     setTimeout(() => { frozen = true; }, 500);
-    if (target === player) playResult('lost', '#lost');
-    else playResult('win', '#win');
+    const won = target !== player || place <= (MODE === 2 ? 3 : 1);
+    playResult(won ? 'win' : 'lost', won ? '#win' : '#lost');
   }
+}
+function alive() { return fighters.filter((f) => !f.dead); }
+function nearest(me, needSight) {
+  let best = null, bd = 1e9;
+  for (const f of fighters) {
+    if (f === me || f.dead) continue;
+    let d = Math.hypot(f.x - me.x, f.y - me.y);
+    if (needSight && !sees(cen(me), cen(f))) d += 5000;
+    if (d < bd) { bd = d; best = f; }
+  }
+  return best;
 }
 
 /* ================= ИИ ВРАГА ================= */
-function aiUpdate(dt) {
-  const e = enemy, p = player;
+function pickTarget(me) {
+  let best = null, bs = 1e9;
+  for (const f of fighters) {
+    if (f === me || f.dead) continue;
+    let v = Math.hypot(f.x - me.x, f.y - me.y) + f.hp / f.maxHp * 250;
+    if (!sees(cen(me), cen(f))) v += 300;
+    if (inFog(f)) v += 900;
+    if (f === me.ai.tgt) v -= 120; // не метаться между целями
+    if (v < bs) { bs = v; best = f; }
+  }
+  return best;
+}
+// насколько точка далека от фронта тумана (в клетках)
+const margin = (x, y) => depth(Math.floor(x / T), Math.floor(y / T)) - fogK;
+const walkable = (a, b) => [-30, 30].every((o) => sees({ x: a.x + o, y: a.y }, { x: b.x + o, y: b.y }) && sees({ x: a.x, y: a.y + o }, { x: b.x, y: b.y + o }));
+function aiUpdate(e, dt) {
+  e.ai.think -= dt;
+  const rethink = e.ai.think <= 0 || !e.ai.tgt || e.ai.tgt.dead;
+  if (rethink) { e.ai.think = rand(0.18, 0.26); e.ai.tgt = pickTarget(e); e.ai.dir = null; }
+  const p = e.ai.tgt;
+  if (!p) { e.vx = e.vy = 0; return; }
   const ec = cen(e), pc = cen(p);
   let dx = pc.x - ec.x, dy = pc.y - ec.y;
   const dist = Math.hypot(dx, dy) || 1;
@@ -477,7 +578,7 @@ function aiUpdate(dt) {
   else if (eReady && pReady)  ideal = range * 0.82;  // оба готовы — дуэль на краю
   else if (!eReady && pReady) ideal = range * 1.25;  // мы перезаряжаемся — отходим
   else                        ideal = range * 0.9;
-  if (hpr < 0.3) ideal += 60;                        // осторожнее при низком здоровье, но бой продолжает
+  if (hpr < 0.35) ideal = range * 1.35;          // ранен — держит дистанцию                        // осторожнее при низком здоровье, но бой продолжает
 
   const radial = clamp((dist - ideal) / 120, -1, 1);
   let mx = nx * radial + px * e.ai.strafe * 0.8 * (1 - Math.abs(radial) * 0.5);
@@ -485,7 +586,7 @@ function aiUpdate(dt) {
 
   // уклонение от волн игрока
   for (const b of bullets) {
-    if (b.owner !== p || !b.react) continue;
+    if (b.owner === e || !b.react) continue;
     const rx = ec.x - b.x, ry = ec.y - b.y;
     const cs = Math.cos(b.a), sn = Math.sin(b.a);
     const along = rx * cs + ry * sn;
@@ -499,8 +600,22 @@ function aiUpdate(dt) {
     }
   }
 
+  const seen = sees(ec, pc);
+  const flee = MODE === 2 && time > 7 && margin(ec.x, ec.y) <= 3; // уходит заранее
+  if (flee || !seen || !walkable(ec, pc)) {
+    if (!e.ai.dir) e.ai.dir = pathDir(ec, flee ? { x: (COLS / 2 + 0.5) * T, y: (ROWS / 2 + 0.5) * T } : pc);
+    mx = e.ai.dir.x; my = e.ai.dir.y;
+  }
+
   const mag = Math.hypot(mx, my);
   if (mag > 1) { mx /= mag; my /= mag; }
+
+  // не шагать в туман и не упираться в стену при стрейфе
+  if (MODE === 2 && time > 7 && !flee) {
+    if (margin(ec.x + mx * T * 1.5, ec.y) <= 2) mx = 0;
+    if (margin(ec.x, ec.y + my * T * 1.5) <= 2) my = 0;
+  }
+  if (solidAt(ec.x + mx * 55, ec.y + my * 55)) e.ai.strafe *= -1;
 
   const speed = 267.05;
   const tvx = mx * speed, tvy = my * speed;
@@ -509,7 +624,7 @@ function aiUpdate(dt) {
   e.vy += (tvy - e.vy) * k;
 
   // стрельба с упреждением
-  if (eReady && dist < range * 0.93) {
+  if (eReady && seen && dist < range * 0.93) {
     if (!e.ai.pending) { e.ai.pending = true; e.ai.fireAt = time + rand(0.12, 0.4); }
     if (e.ai.pending && time >= e.ai.fireAt) {
       let tt = dist / e.def.bulletSpeed;
@@ -536,8 +651,7 @@ function atkFrames(f) { const m = [null, window.SHELLY_MODEL, window.NITA_MODEL,
 function hasAtkAnim(f) { return atkFrames(f) > 0; }
 function setAnim(f, n, force) { if (f.cur === n && !force) return; f.prev = f.cur; f.tp = f.tc; f.cur = n; f.tc = 0; f.fade = 0; }
 function animUpdate(dt) {
-  for (const f of [player, enemy]) {
-    const other = f === player ? enemy : player;
+  for (const f of fighters) {
     const spd = over ? 0 : Math.hypot(f.vx, f.vy);
     const moving = spd > 20;
     const atkDur = hasAtkAnim(f) ? Math.max(atkFrames(f) / 30, 0.3) : 0;
@@ -550,7 +664,10 @@ function animUpdate(dt) {
     let target;
     if (f.aimT > 0) { f.aimT -= dt; target = f.face; }
     else if (moving) target = Math.atan2(f.vx, f.vy);
-    else target = Math.atan2(other.x - f.x, other.y - f.y);
+    else {
+      const o = f === player ? (MODE === 1 ? nearest(f, false) : null) : f.ai.tgt;
+      target = o ? Math.atan2(o.x - f.x, o.y - f.y) : f.face;
+    }
     f.face = turnTo(f.face, target, dt * 11);
   }
 }
@@ -564,7 +681,7 @@ function update(dt) {
   effects = effects.filter((e) => e.t < e.dur);
   for (const d of dmgTexts) d.t += dt;
   dmgTexts = dmgTexts.filter((d) => d.t < 0.8);
-  for (const f of [player, enemy]) {
+  for (const f of fighters) {
     if (f.flash > 0) f.flash -= dt;
     if (f.dead) f.deathT += dt;
   }
@@ -584,11 +701,23 @@ function update(dt) {
   player.vx = mx * ps; player.vy = my * ps;
 
   if (player.cd > 0) player.cd = Math.max(0, player.cd - dt);
-  if (enemy.cd > 0)  enemy.cd  = Math.max(0, enemy.cd - dt);
+  for (const f of fighters) {
+    if (f === player || f.dead) continue;
+    f.cd = Math.max(0, f.cd - dt);
+    aiUpdate(f, dt);
+  }
 
-  aiUpdate(dt);
+  // туман: старт на 6-й секунде, дальше клетка каждые 2 с
+  if (MODE === 2) fogK = time < 10 ? 0 : 1 + Math.floor((time - 10) / 3.2);
+  for (const f of fighters) {
+    if (f.dead) continue;
+    if (!inFog(f)) { f.fogT = 0; continue; }
+    f.fogT += dt;
+    if (f.fogT >= 1) { f.fogT -= 1; damage(f, 1000, f.x, f.y - BODY_OFF); }
+  }
 
-  for (const f of [player, enemy]) {
+  for (const f of fighters) {
+    if (f.dead) continue;
     f.x += f.vx * dt;
     f.y += f.vy * dt;
     const B = getBounds(f);
@@ -596,21 +725,25 @@ function update(dt) {
     if (f.x > B.x2) { f.x = B.x2; if (f.vx > 0) f.vx = 0; }
     if (f.y < B.y1) { f.y = B.y1; if (f.vy < 0) f.vy = 0; }
     if (f.y > B.y2) { f.y = B.y2; if (f.vy > 0) f.vy = 0; }
+    collide(f);
   }
 
   // очереди выстрелов
-  for (const f of [player, enemy]) processBurst(f, dt);
+  for (const f of fighters) if (!f.dead) processBurst(f, dt);
 
   // пули
   for (const b of bullets) {
     const step = b.def.bulletSpeed * dt;
     b.x += b.vx * dt; b.y += b.vy * dt;
     b.traveled += step;
-    const target = b.owner === player ? enemy : player;
-    const tc = cen(target);
-    if (!over && !target.dead && Math.hypot(tc.x - b.x, tc.y - b.y) < b.radius + BODY_R) {
-      b.dead = true;
-      damage(target, b.dmg, tc.x, tc.y);
+    if (solidAt(b.x, b.y)) { b.dead = true; addEffect(b.x - b.vx * dt, b.y - b.vy * dt, 'hit'); continue; }
+    for (const t of fighters) {
+      if (over || t === b.owner || t.dead) continue;
+      if (Math.hypot(t.x - b.x, t.y - BODY_OFF - b.y) < b.radius + BODY_R) {
+        b.dead = true;
+        damage(t, b.dmg, t.x, t.y - BODY_OFF);
+        break;
+      }
     }
     if (b.traveled >= b.def.range) b.dead = true;
   }
@@ -630,17 +763,199 @@ function drawText(text, x, y, font, size, color) {
   ctx.fillText(text, x, y);
 }
 
-function drawBackground() {
-  const bg = images['bg'];
-  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
-  if (bg) {
-    const sc = Math.max(W / bg.width, H / bg.height);
-    const w = bg.width * sc, h = bg.height * sc;
-    ctx.drawImage(bg, (W - w) / 2, (H - h) / 2, w, h);
-  } else {
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, W, H);
+const RES = 1.5;
+function seeded(n) { return () => (n = (n * 16807) % 2147483647) / 2147483647; }
+function canv(w, h) {
+  const c = document.createElement('canvas');
+  c.width = w * RES; c.height = h * RES;
+  const x = c.getContext('2d'); x.scale(RES, RES);
+  return [c, x];
+}
+function rr(x, a, b, w, h, r, color) {
+  x.fillStyle = color; x.beginPath();
+  x.moveTo(a + r, b);
+  x.arcTo(a + w, b, a + w, b + h, r); x.arcTo(a + w, b + h, a, b + h, r);
+  x.arcTo(a, b + h, a, b, r); x.arcTo(a, b, a + w, b, r);
+  x.fill();
+}
+function speckle(x, rnd, w, h, n) {
+  for (let i = 0; i < n; i++) {
+    x.fillStyle = rnd() < 0.5 ? 'rgba(255,255,255,.09)' : 'rgba(0,0,0,.12)';
+    x.fillRect(rnd() * w, rnd() * h, 1 + rnd() * 2.5, 1 + rnd() * 2);
   }
+}
+/* ---------- 3D-стены (WebGL) ---------- */
+const WH = 62, BV = 8, TILT = 0.42, CAM_D = 950; // высота, фаска, наклон, высота камеры
+function wallAtlas() {
+  const c = document.createElement('canvas'); c.width = 512; c.height = 256;
+  const x = c.getContext('2d'), rnd = seeded(777);
+  x.fillStyle = '#4a3a58'; x.fillRect(0, 0, 256, 256);
+  for (const [a, b, w, h] of [[0, 0, 150, 120], [150, 0, 106, 120], [0, 120, 100, 136], [100, 120, 156, 136]]) {
+    const g = x.createLinearGradient(a, b, a + w, b + h);
+    g.addColorStop(0, 'hsl(272,20%,66%)'); g.addColorStop(1, 'hsl(268,18%,53%)');
+    rr(x, a + 4, b + 4, w - 8, h - 8, 18, 'hsl(272,19%,74%)');
+    rr(x, a + 8, b + 9, w - 13, h - 14, 14, g);
+  }
+  x.fillStyle = '#2a1d36'; x.fillRect(256, 0, 256, 256);
+  for (let row = 0; row < 3; row++)
+    for (let a = row % 2 ? -64 : 0; a < 256; a += 128) {
+      x.save(); x.beginPath(); x.rect(256, 0, 256, 256); x.clip();
+      rr(x, 256 + a + 4, row * 85 + 4, 120, 77, 14, `hsl(270,21%,${43 + rnd() * 10}%)`);
+      x.fillStyle = 'rgba(255,255,255,.18)'; x.fillRect(256 + a + 14, row * 85 + 8, 100, 7);
+      x.restore();
+    }
+  for (let i = 0; i < 2600; i++) {
+    x.fillStyle = rnd() < 0.5 ? 'rgba(255,255,255,.12)' : 'rgba(0,0,0,.16)';
+    x.fillRect(rnd() * 512, rnd() * 256, 2 + rnd() * 4, 2 + rnd() * 3);
+  }
+  return c;
+}
+const W3 = (() => {
+  const cv = document.createElement('canvas');
+  const gl = cv.getContext('webgl', { antialias: true, alpha: true });
+  if (!gl) return null;
+  const sh = (t, src) => { const o = gl.createShader(t); gl.shaderSource(o, src); gl.compileShader(o); return o; };
+  const pr = gl.createProgram();
+  gl.attachShader(pr, sh(gl.VERTEX_SHADER,
+    'attribute vec3 aP;attribute vec3 aT;uniform vec4 uV;uniform vec2 uS;varying vec3 vT;varying float vZ;' +
+    'void main(){vT=aT;vZ=aP.z;float w=(' + CAM_D + '.-aP.z)/' + CAM_D + '.;' +
+    'vec2 c=uS*.5;vec2 d=vec2(aP.x,aP.y-aP.z*' + TILT + ')*uV.z+uV.xy-c;' +
+    'vec2 n=(c+d/w)/uS*2.-1.;float z=-(aP.z+(aP.y*uV.z+uV.y-c.y)/uV.z*' + TILT + ')/2000.;' +
+    'gl_Position=vec4(n.x*w,-n.y*w,z*w,w);}'));
+  gl.attachShader(pr, sh(gl.FRAGMENT_SHADER,
+    'precision mediump float;uniform sampler2D uTex;varying vec3 vT;varying float vZ;' +
+    'void main(){float ao=.62+.38*clamp(vZ/' + WH + '.,0.,1.);gl_FragColor=vec4(texture2D(uTex,vT.xy).rgb*vT.z*ao,1.);}'));
+  gl.linkProgram(pr); gl.useProgram(pr);
+  const data = [], start = [];
+  const quad = (a, b, c, d, side, k) => {
+    const u0 = side ? 0.502 : 0.002, u1 = side ? 0.998 : 0.498;
+    const uv = [[u0, 0], [u1, 0], [u1, 1], [u0, 1]], v = [a, b, c, d];
+    for (const i of [0, 1, 2, 0, 2, 3]) data.push(...v[i], ...uv[i], k);
+  };
+  for (let r = 0; r < ROWS; r++) {
+    start[r] = data.length / 6;
+    for (let c = 0; c < COLS; c++) {
+      if (!solid(c, r)) continue;
+      const L = c * T, R = L + T, U = r * T, D = U + T, h = WH - BV, k = 0.94 + ((c * 7 + r * 13) % 5) * 0.03;
+      const n = !solid(c, r - 1), so = !solid(c, r + 1), w = !solid(c - 1, r), e = !solid(c + 1, r);
+      const l = w ? L + BV : L, rt = e ? R - BV : R, u = n ? U + BV : U, d = so ? D - BV : D;
+      quad([l, u, WH], [rt, u, WH], [rt, d, WH], [l, d, WH], 0, k);
+      if (n) { quad([l, u, WH], [rt, u, WH], [R, U, h], [L, U, h], 0, 1.3); quad([L, U, h], [R, U, h], [R, U, 0], [L, U, 0], 1, 0.6); }
+      if (so) { quad([l, d, WH], [rt, d, WH], [R, D, h], [L, D, h], 0, 1.14); quad([L, D, h], [R, D, h], [R, D, 0], [L, D, 0], 1, 1); }
+      if (w) { quad([l, u, WH], [l, d, WH], [L, D, h], [L, U, h], 0, 1.2); quad([L, U, h], [L, D, h], [L, D, 0], [L, U, 0], 1, 0.82); }
+      if (e) { quad([rt, u, WH], [rt, d, WH], [R, D, h], [R, U, h], 0, 0.78); quad([R, U, h], [R, D, h], [R, D, 0], [R, U, 0], 1, 0.62); }
+    }
+  }
+  start[ROWS] = data.length / 6;
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+  ['aP', 'aT'].forEach((name, i) => {
+    const loc = gl.getAttribLocation(pr, name);
+    gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 24, i * 12);
+  });
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, wallAtlas());
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  const uV = gl.getUniformLocation(pr, 'uV'), uS = gl.getUniformLocation(pr, 'uS');
+  gl.enable(gl.DEPTH_TEST);
+  return {
+    cv,
+    rows(a, b) { // рисует ряды [a, b) поверх 2D-холста
+      if (b <= a) return;
+      if (cv.width !== canvas.width || cv.height !== canvas.height) { cv.width = canvas.width; cv.height = canvas.height; }
+      gl.viewport(0, 0, cv.width, cv.height);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.uniform4f(uV, OX, OY, S, 0); gl.uniform2f(uS, W, H);
+      gl.drawArrays(gl.TRIANGLES, start[a], start[b] - start[a]);
+      ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(cv, 0, 0); ctx.restore();
+    }
+  };
+})();
+const floorPat = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = T * 4;
+  const x = c.getContext('2d'), rnd = seeded(12345);
+  for (let r = 0; r < 4; r++) for (let k = 0; k < 4; k++) {
+    x.fillStyle = (r + k) % 2 ? '#c99a6b' : '#c29264'; x.fillRect(k * T, r * T, T, T);
+  }
+  speckle(x, rnd, T * 4, T * 4, 320);
+  return ctx.createPattern(c, 'repeat');
+})();
+function view() { return { x: -OX / S, y: -OY / S, w: W / S, h: H / S }; }
+
+function updateCamera() {
+  const vw = W / S, vh = H / S, c = cen(player);
+  const pick = (v, view, size) => view >= size ? (size - view) / 2 : clamp(v, 0, size - view);
+  OX = -pick(c.x - vw / 2, vw, MW) * S;
+  OY = -pick(c.y - vh * (MODE === 1 ? 0.62 : 0.52), vh, MH) * S; // мы чуть ниже центра, обзор вперёд
+}
+function drawBackground() {
+  updateCamera();
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.fillStyle = '#140d1a'; ctx.fillRect(0, 0, W, H);
+  ctx.setTransform(DPR * S, 0, 0, DPR * S, DPR * OX, DPR * OY);
+  const v = view();
+  ctx.fillStyle = floorPat; ctx.fillRect(0, 0, MW, MH);
+  ctx.fillStyle = 'rgba(40,15,30,.3)';
+  for (let r = Math.max(0, Math.floor(v.y / T) - 1); r <= Math.min(ROWS - 1, (v.y + v.h) / T); r++)
+    for (let c = Math.max(0, Math.floor(v.x / T) - 1); c <= Math.min(COLS - 1, (v.x + v.w) / T); c++)
+      if (solid(c, r)) ctx.fillRect(c * T + 12, r * T + 10, T, T);
+}
+// стены и бойцы по рядам: стена снизу перекрывает бойца
+function drawScene(list, use3d) {
+  const r0 = clamp(Math.floor(-OY / S / T) - 2, 0, ROWS);
+  const r1 = clamp(Math.ceil((H - OY) / S / T) + 2, 0, ROWS);
+  if (W3) W3.rows(r0, r1);
+  else {
+    ctx.fillStyle = '#6d5a80';
+    for (let r = r0; r < r1; r++) for (let c = 0; c < COLS; c++) if (solid(c, r)) ctx.fillRect(c * T, r * T, T, T);
+  }
+  if (use3d) drawFighters3D(list); else for (const f of list) drawFighter(f);
+  if (!W3) return;
+  // стены ниже бойца перерисовываем маленькими кусками из готового кадра
+  const scr = (x, y) => { // мир (верх стены) -> пиксели холста
+    const w = (CAM_D - WH) / CAM_D;
+    return [(W / 2 + (x * S + OX - W / 2) / w) * DPR, (H / 2 + ((y - WH * TILT) * S + OY - H / 2) / w) * DPR];
+  };
+  ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0);
+  for (const f of list) {
+    const c0 = Math.floor(f.x / T), r = Math.floor(cen(f).y / T) + 1;
+    for (let c = c0 - 1; c <= c0 + 1; c++) {
+      if (!solid(c, r)) continue;
+      const a = scr(c * T, r * T), b = scr(c * T + T, r * T + T);
+      const x = Math.max(0, a[0]), y = Math.max(0, a[1]);
+      const w = Math.min(W3.cv.width, b[0]) - x, h = Math.min(W3.cv.height, b[1]) - y;
+      if (w > 0 && h > 0) ctx.drawImage(W3.cv, x, y, w, h, x, y, w, h);
+    }
+  }
+  ctx.restore();
+}
+
+/* ================= ТУМАН ================= */
+let fogK = 0; // сколько клеток от края уже в тумане
+const depth = (c, r) => Math.min(c, r, COLS - 1 - c, ROWS - 1 - r);
+const inFog = (f) => fogK > 0 && depth(Math.floor(f.x / T), Math.floor(cen(f).y / T)) <= fogK;
+const puff = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const x = c.getContext('2d');
+  for (const [a, b, r] of [[64, 64, 56], [42, 50, 34], [86, 76, 38], [70, 36, 28]]) {
+    const g = x.createRadialGradient(a, b, 0, a, b, r);
+    g.addColorStop(0, 'rgba(255,255,255,.75)'); g.addColorStop(0.6, 'rgba(235,250,245,.35)'); g.addColorStop(1, 'rgba(230,250,240,0)');
+    x.fillStyle = g; x.fillRect(0, 0, 128, 128);
+  }
+  return c;
+})();
+function drawFog() {
+  if (!fogK) return;
+  const v = view();
+  for (let r = Math.max(0, Math.floor(v.y / T) - 1); r <= Math.min(ROWS - 1, (v.y + v.h) / T + 1); r++)
+    for (let c = Math.max(0, Math.floor(v.x / T) - 1); c <= Math.min(COLS - 1, (v.x + v.w) / T + 1); c++) {
+      if (depth(c, r) > fogK) continue;
+      ctx.fillStyle = 'rgba(232,246,242,.42)'; ctx.fillRect(c * T, r * T, T, T);
+      const q = c * 1.7 + r * 2.3, size = T * (1.7 + 0.25 * Math.sin(time * 2 + q));
+      ctx.drawImage(puff, (c + 0.5) * T + Math.sin(time * 0.9 + q) * 18 - size / 2,
+                          (r + 0.5) * T + Math.cos(time * 1.2 + q * 1.4) * 18 - size / 2, size, size);
+    }
 }
 
 function drawFighter(f) {
@@ -838,14 +1153,14 @@ function render() {
   drawBackground();
 
   ctx.setTransform(DPR * S, 0, 0, DPR * S, DPR * OX, DPR * OY);
-  const list = [player, enemy].sort((a, b) => a.y - b.y);
-  if (M3_SHELLY || M3_NITA || M3_COLT) {
-    for (const f of list) drawShadow3D(f);
-    drawFighters3D(list);
-  } else {
-    for (const f of list) drawFighter(f);
-  }
+  const v = view();
+  const list = fighters.filter((f) => f.x > v.x - 150 && f.x < v.x + v.w + 150 && f.y > v.y - 80 && f.y < v.y + v.h + 220 && deathFx(f))
+    .sort((a, b) => a.y - b.y);
+  const use3d = !!(M3_SHELLY || M3_NITA || M3_COLT);
+  if (use3d) for (const f of list) drawShadow3D(f);
+  drawScene(list, use3d);
   for (const b of bullets) drawBullet(b);
+  drawFog();
   for (const f of list) drawBars(f);
   for (const e of effects) drawEffect(e);
   for (const d of dmgTexts) {
@@ -862,6 +1177,12 @@ function render() {
   ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
   drawJoystick();
   drawAttackButton();
+  if (MODE === 2) {
+    const size = Math.max(16, Math.min(W, H) * 0.055);
+    ctx.font = size + 'px Lilita';
+    const text = 'Осталось бойцов: ' + alive().length;
+    drawText(text, 24 + ctx.measureText(text).width / 2, 14 + size / 2, 'Lilita', size);
+  }
 }
 
 /* ================= ДЖОЙСТИК ================= */
@@ -938,14 +1259,21 @@ function loop(ts) {
 }
 
 async function start() {
-  const enemyId = IDS[Math.floor(Math.random() * IDS.length)];
-  player = makeFighter(BRAWLER_ID, LVL, 260, 470, PLAYER_NAME, false);
-  enemy  = makeFighter(enemyId, enemyLevel(), WORLD_W - 260, 470,
-            'Бот', true);
-  player.face = Math.atan2(enemy.x - player.x, enemy.y - player.y);
-  enemy.face  = Math.atan2(player.x - enemy.x, player.y - enemy.y);
+  if (MODE === 1) {
+    const enemyId = IDS[Math.floor(Math.random() * IDS.length)];
+    player = makeFighter(BRAWLER_ID, LVL, MW / 2, MH - T * 2.5 + BODY_OFF, PLAYER_NAME, false);
+    fighters = [player, makeFighter(enemyId, enemyLevel(), MW / 2, T * 2.5 + BODY_OFF, 'Бот', true)];
+    player.face = Math.PI;
+  } else {
+    const shift = Math.floor(Math.random() * IDS.length);
+    fighters = SPAWNS.map(([c, r], i) => makeFighter(
+      i ? IDS[(i + shift) % IDS.length] : BRAWLER_ID, i ? enemyLevel() : LVL,
+      (c + 0.5) * T, (r + 0.5) * T + BODY_OFF, i ? 'Бот ' + i : PLAYER_NAME, i > 0));
+    player = fighters[0];
+    player.face = Math.PI;
+  }
 
-  const keys = ['bg', 'shadow', 'health', 'health_enemy', 'attack', 'joystick', 'stick'];
+  const keys = ['shadow', 'health', 'health_enemy', 'attack', 'joystick', 'stick'];
   for (const id of IDS) {
     keys.push(BRAWLERS[id].tex, BRAWLERS[id].bullet);
     loadSound(BRAWLERS[id].sound);
