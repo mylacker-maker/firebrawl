@@ -437,7 +437,6 @@ function spawnBullet(shooter, angle, react) {
 
 function fire(shooter, angle) {
   const d = shooter.def;
-  if (NET && owns(shooter)) NET.ev.push([shooter.slot, angle]);
   shooter.cd = d.reload;
   shooter.face = Math.atan2(Math.cos(angle), Math.sin(angle)); // повернуться в сторону выстрела
   shooter.aimT = 0.4;
@@ -507,7 +506,6 @@ function damage(target, amount, hx, hy) {
   if (target.dead || over) return;
   target.flash = 0.18;
   addEffect(hx, hy, 'hit');
-  if (!owns(target)) return;
   target.hp -= amount;
   dmgTexts.push({ f: target, v: Math.round(amount), red: target === player, t: 0 });
   if (target.hp <= 0) die(target);
@@ -710,11 +708,7 @@ function update(dt) {
   for (const f of fighters) {
     if (f === player || f.dead) continue;
     f.cd = Math.max(0, f.cd - dt);
-    if (owns(f)) aiUpdate(f, dt);
-    else if (f.net) { // плавно подтягиваем к позиции с сервера
-      f.x += (f.net[0] - f.x) * Math.min(1, dt * 8); f.y += (f.net[1] - f.y) * Math.min(1, dt * 8);
-      f.vx = f.net[2]; f.vy = f.net[3]; f.face = f.net[4];
-    }
+    aiUpdate(f, dt);
   }
 
   // туман: старт на 6-й секунде, дальше клетка каждые 2 с
@@ -1270,109 +1264,19 @@ function loop(ts) {
   if (!frozen) requestAnimationFrame(loop);
 }
 
-/* ================= ОНЛАЙН ================= */
-const CAP = MODE === 2 ? 10 : 2;
-let NET = null, netErr = '';
-function owns(f) {
-  return !NET || f === player || (NET.host === NET.me && (f.bot || NET.gone.includes(f.slot)));
-}
-async function post(path, data, ms = 6000) {
-  const c = new AbortController(), t = setTimeout(() => c.abort(), ms);
-  try {
-    const body = JSON.stringify(data);
-    const r = NET.get
-      ? await fetch(NET.url + path + '?d=' + encodeURIComponent(body) + '&_=' + Math.random(), { cache: 'no-store', signal: c.signal })
-      : await fetch(NET.url + path, { method: 'POST', body, signal: c.signal });
-    if (!r.ok) throw new Error(r.status);
-    return await r.json();
-  } finally { clearTimeout(t); }
-}
-async function connect() {
-  let step = 'адрес из Firebase';
-  try {
-    let url = qs.get('server');
-    if (!url) url = await (await fetch('https://andchat-12b2c-default-rtdb.firebaseio.com/server.json')).json();
-    if (typeof url !== 'string') throw new Error(url && url.error ? url.error : 'в /server пусто');
-    step = url.replace(/^https?:\/\//, '') + '/mm/join';
-    NET = { url: url.replace(/\/$/, ''), since: 0, ev: [], gone: [], host: 0 };
-    const me = { mode: MODE, name: PLAYER_NAME, brawler: BRAWLER_ID, lvl: LVL };
-    const j = await post('/mm/join', me, 9000).catch(() => { NET.get = true; return post('/mm/join', me, 9000); }); // POST не прошёл — пробуем GET
-    Object.assign(NET, j);
-  } catch (e) { NET = null; netErr = step + ': ' + (e.name === 'AbortError' ? 'нет ответа' : e.message); } // играем с ботами
-}
-async function sync() {
-  const st = {}, ev = NET.ev.splice(0), quit = over;
-  for (const f of fighters) if (owns(f)) st[f.slot] = [Math.round(f.x), Math.round(f.y), Math.round(f.vx), Math.round(f.vy), f.face, Math.ceil(f.hp), f.dead ? 1 : 0];
-  let res = null;
-  try {
-    res = await post('/mm/sync', { room: NET.room, me: NET.me, s: st, ev, since: NET.since, quit });
-    NET.since = res.seq; NET.host = res.host; NET.gone = res.gone.map(Number);
-    NET.players = res.players; NET.left = res.left;
-    for (const f of fighters) {
-      const n = res.st[f.slot];
-      if (!n || owns(f)) continue;
-      f.net = n;
-      if (n[5] < f.hp) { if (!f.dead) dmgTexts.push({ f, v: f.hp - n[5], red: false, t: 0 }); f.hp = n[5]; }
-      if (n[6]) die(f);
-    }
-    if (fighters.length) {
-      if (res.t > 0) time = res.t;
-      for (const [slot, a] of res.ev) if (fighters[slot] && !fighters[slot].dead) fire(fighters[slot], a);
-    }
-  } catch (e) { NET.ev.unshift(...ev); }
-  return res;
-}
-async function netLoop() {
-  await sync();
-  if (!over) setTimeout(netLoop, 80); else sync(); // последнее сообщение: вышел
-}
-async function lobby() {
-  let end = performance.now() + 10000;
-  const joined = connect();
-  let left = 10, n = 1, timer = 0;
-  const draw = () => {
-    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
-    ctx.fillStyle = '#1d1430'; ctx.fillRect(0, 0, W, H);
-    drawText('Подбор игроков', W / 2, H / 2 - 50, 'Pusia', 34);
-    drawText(n + ' / ' + CAP, W / 2, H / 2, 'Pusia', 44, '#1fea45');
-    drawText(String(Math.ceil(left)), W / 2, H / 2 + 56, 'Pusia', 30);
-    if (netErr) drawText(netErr, W / 2, H - 30, 'Pusia', 14, '#ff6a55');
-  };
-  timer = setInterval(draw, 100);
-  await joined;
-  if (NET) end = performance.now() + 10000; // отсчёт с момента входа
-  while (true) {
-    if (NET) { const r = await sync(); if (r) { n = r.players.length; left = r.left; } }
-    if (!NET || !NET.players) left = (end - performance.now()) / 1000;
-    if (left <= 0 || performance.now() > end + 3000) break;
-    await new Promise((ok) => setTimeout(ok, 300));
-  }
-  clearInterval(timer);
-  if (NET && !NET.players) NET = null;
-}
+/* ================= БОЙЦЫ ================= */
 function setupFighters() {
-  const seed = NET ? NET.seed : 1 + Math.floor(Math.random() * 1e9);
-  const humans = NET ? NET.players : [{ name: PLAYER_NAME, brawler: BRAWLER_ID, lvl: LVL }];
-  const me = NET ? NET.me : 0;
   const spots = MODE === 2 ? SPAWNS.map(([c, r]) => [(c + 0.5) * T, (r + 0.5) * T + BODY_OFF])
     : [[MW / 2, MH - T * 2.5 + BODY_OFF], [MW / 2, T * 2.5 + BODY_OFF]];
-  const botLvl = enemyLevel();
-  fighters = spots.map(([x, y], i) => {
-    const h = humans[i];
-    const id = h && BRAWLERS[h.brawler] ? Number(h.brawler) : IDS[(seed + i) % IDS.length];
-    const f = makeFighter(id, h ? h.lvl : botLvl, x, y, h ? h.name : (MODE === 2 ? 'Бот ' + i : 'Бот'), i !== me);
-    f.slot = i; f.bot = !h;
-    if (y < MH / 2) f.face = 0; else f.face = Math.PI;
-    return f;
-  });
-  player = fighters[me];
+  const shift = Math.floor(Math.random() * IDS.length), botLvl = enemyLevel();
+  fighters = spots.map(([x, y], i) => makeFighter(
+    i ? IDS[(shift + i) % IDS.length] : BRAWLER_ID, i ? botLvl : LVL, x, y,
+    i ? (MODE === 2 ? 'Бот ' + i : 'Бот') : PLAYER_NAME, i > 0));
+  player = fighters[0];
+  player.face = Math.PI;
 }
 
 async function start() {
-  const match = lobby().then(() => {
-    if (NET) MAP = makeMap(seeded(NET.seed % 2147483646 + 1));
-  });
-
   const keys = ['shadow', 'attack', 'joystick', 'stick'];
   for (const id of IDS) {
     keys.push(BRAWLERS[id].tex, BRAWLERS[id].bullet);
@@ -1392,10 +1296,8 @@ async function start() {
   }
   if (images['attack']) tints['attack_dark'] = makeTint(images['attack'], 'rgba(0,0,0,0.6)');
 
-  await match;
   W3 = makeW3();
   setupFighters();
-  if (NET) netLoop();
   ensureBattle();
   requestAnimationFrame((ts) => { last = ts; loop(ts); });
 }
