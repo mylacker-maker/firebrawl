@@ -82,7 +82,7 @@ const BRAWLERS = {
 };
 if (!BRAWLERS[BRAWLER_ID]) BRAWLER_ID = 1;
 const IDS = Object.keys(BRAWLERS).map(Number);
-const MODE = qs.get('mode') === '1' ? 1 : 2; // без ключа — режим 2
+const MODE = qs.get('mode') === '2' ? 2 : 1; // без ключа — дуэль
 
 
 /* ================= ЗАГРУЗКА ================= */
@@ -321,25 +321,27 @@ const HALF = [
   '#.....###..###.....#'
 ];
 const N2 = 48; // сторона квадратной карты режима 2
-function bigMap() {
+function bigMap(rnd) {
   const g = [...Array(N2)].map((_, r) => [...Array(N2)].map((_, c) => (c === 0 || r === 0 || c === N2 - 1 || r === N2 - 1) ? '#' : '.'));
   const shapes = [[], ['0000', '0001'], ['11', '11'].map((v) => v), ['1111', '1000', '1000'], ['0110', '0110', '0110'], ['1001', '1111'], ['0100', '1110', '0100']];
   shapes[1] = ['1111'];
   for (let by = 0; by < 8; by++) for (let bx = 0; bx < 8; bx++) {
-    if ((bx === 3 || bx === 4) && (by === 3 || by === 4) && Math.random() < 0.5) continue;
-    let sh = shapes[Math.floor(Math.random() * shapes.length)];
-    if (Math.random() < 0.5) sh = sh.slice().reverse();
+    if ((bx === 3 || bx === 4) && (by === 3 || by === 4) && rnd() < 0.5) continue;
+    let sh = shapes[Math.floor(rnd() * shapes.length)];
+    if (rnd() < 0.5) sh = sh.slice().reverse();
     sh.forEach((row, y) => [...row].forEach((v, x) => { if (v === '1') g[by * 6 + 1 + y][bx * 6 + 1 + x] = '#'; }));
   }
   return g;
 }
 // 10 стартовых точек по краям квадрата, первая — наша (снизу по центру)
 const SPAWNS = [[24, 43], [10, 43], [4, 32], [4, 15], [10, 4], [24, 4], [37, 4], [43, 15], [43, 32], [37, 43]];
-const MAP = MODE === 1 ? HALF.concat(HALF.slice().reverse()) : (() => {
-  const g = bigMap();
+function makeMap(rnd) {
+  if (MODE === 1) return HALF.concat(HALF.slice().reverse());
+  const g = bigMap(rnd);
   for (const [c, r] of SPAWNS) for (let y = -1; y <= 1; y++) for (let x = -1; x <= 1; x++) g[r + y][c + x] = '.';
   return g.map((row) => row.join(''));
-})();
+}
+let MAP = makeMap(Math.random);
 const COLS = MAP[0].length, ROWS = MAP.length, MW = COLS * T, MH = ROWS * T;
 const solid = (c, r) => c < 0 || r < 0 || c >= COLS || r >= ROWS || MAP[r][c] === '#';
 const solidAt = (x, y) => solid(Math.floor(x / T), Math.floor(y / T));
@@ -435,6 +437,7 @@ function spawnBullet(shooter, angle, react) {
 
 function fire(shooter, angle) {
   const d = shooter.def;
+  if (NET && owns(shooter)) NET.ev.push([shooter.slot, angle]);
   shooter.cd = d.reload;
   shooter.face = Math.atan2(Math.cos(angle), Math.sin(angle)); // повернуться в сторону выстрела
   shooter.aimT = 0.4;
@@ -502,11 +505,15 @@ function addEffect(x, y, type) {
 
 function damage(target, amount, hx, hy) {
   if (target.dead || over) return;
-  target.hp -= amount;
   target.flash = 0.18;
-  dmgTexts.push({ f: target, v: Math.round(amount), red: target === player, t: 0 });
   addEffect(hx, hy, 'hit');
-  if (target.hp <= 0) {
+  if (!owns(target)) return;
+  target.hp -= amount;
+  dmgTexts.push({ f: target, v: Math.round(amount), red: target === player, t: 0 });
+  if (target.hp <= 0) die(target);
+}
+function die(target) {
+  if (target.dead || over) return;
     const place = alive().length; // место погибшего
     target.hp = 0;
     target.dead = true;
@@ -520,7 +527,6 @@ function damage(target, amount, hx, hy) {
     setTimeout(() => { frozen = true; }, 500);
     const won = target !== player || place <= (MODE === 2 ? 3 : 1);
     playResult(won ? 'win' : 'lost', won ? '#win' : '#lost');
-  }
 }
 function alive() { return fighters.filter((f) => !f.dead); }
 function nearest(me, needSight) {
@@ -704,7 +710,11 @@ function update(dt) {
   for (const f of fighters) {
     if (f === player || f.dead) continue;
     f.cd = Math.max(0, f.cd - dt);
-    aiUpdate(f, dt);
+    if (owns(f)) aiUpdate(f, dt);
+    else if (f.net) { // плавно подтягиваем к позиции с сервера
+      f.x += (f.net[0] - f.x) * Math.min(1, dt * 8); f.y += (f.net[1] - f.y) * Math.min(1, dt * 8);
+      f.vx = f.net[2]; f.vy = f.net[3]; f.face = f.net[4];
+    }
   }
 
   // туман: старт на 6-й секунде, дальше клетка каждые 2 с
@@ -811,7 +821,8 @@ function wallAtlas() {
   }
   return c;
 }
-const W3 = (() => {
+let W3 = null;
+function makeW3() {
   const cv = document.createElement('canvas');
   const gl = cv.getContext('webgl', { antialias: true, alpha: true });
   if (!gl) return null;
@@ -872,7 +883,7 @@ const W3 = (() => {
       ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(cv, 0, 0); ctx.restore();
     }
   };
-})();
+}
 const floorPat = (() => {
   const c = document.createElement('canvas'); c.width = c.height = T * 4;
   const x = c.getContext('2d'), rnd = seeded(12345);
@@ -1259,20 +1270,103 @@ function loop(ts) {
   if (!frozen) requestAnimationFrame(loop);
 }
 
-async function start() {
-  if (MODE === 1) {
-    const enemyId = IDS[Math.floor(Math.random() * IDS.length)];
-    player = makeFighter(BRAWLER_ID, LVL, MW / 2, MH - T * 2.5 + BODY_OFF, PLAYER_NAME, false);
-    fighters = [player, makeFighter(enemyId, enemyLevel(), MW / 2, T * 2.5 + BODY_OFF, 'Бот', true)];
-    player.face = Math.PI;
-  } else {
-    const shift = Math.floor(Math.random() * IDS.length);
-    fighters = SPAWNS.map(([c, r], i) => makeFighter(
-      i ? IDS[(i + shift) % IDS.length] : BRAWLER_ID, i ? enemyLevel() : LVL,
-      (c + 0.5) * T, (r + 0.5) * T + BODY_OFF, i ? 'Бот ' + i : PLAYER_NAME, i > 0));
-    player = fighters[0];
-    player.face = Math.PI;
+/* ================= ОНЛАЙН ================= */
+const CAP = MODE === 2 ? 10 : 2;
+let NET = null, netErr = '';
+function owns(f) {
+  return !NET || f === player || (NET.host === NET.me && (f.bot || NET.gone.includes(f.slot)));
+}
+async function post(path, data) {
+  const c = new AbortController(), t = setTimeout(() => c.abort(), 3000);
+  try {
+    const r = await fetch(NET.url + path, { method: 'POST', body: JSON.stringify(data), signal: c.signal });
+    if (!r.ok) throw new Error(r.status);
+    return await r.json();
+  } finally { clearTimeout(t); }
+}
+async function connect() {
+  let step = 'адрес из Firebase';
+  try {
+    let url = qs.get('server');
+    if (!url) url = await (await fetch('https://andchat-12b2c-default-rtdb.firebaseio.com/server.json')).json();
+    if (typeof url !== 'string') throw new Error(url && url.error ? url.error : 'в /server пусто');
+    step = url.replace(/^https?:\/\//, '') + '/mm/join';
+    NET = { url: url.replace(/\/$/, ''), since: 0, ev: [], gone: [], host: 0 };
+    const j = await post('/mm/join', { mode: MODE, name: PLAYER_NAME, brawler: BRAWLER_ID, lvl: LVL });
+    Object.assign(NET, j);
+  } catch (e) { NET = null; netErr = step + ': ' + e.message; } // играем с ботами
+}
+async function sync() {
+  const st = {}, ev = NET.ev.splice(0), quit = over;
+  for (const f of fighters) if (owns(f)) st[f.slot] = [Math.round(f.x), Math.round(f.y), Math.round(f.vx), Math.round(f.vy), f.face, Math.ceil(f.hp), f.dead ? 1 : 0];
+  let res = null;
+  try {
+    res = await post('/mm/sync', { room: NET.room, me: NET.me, s: st, ev, since: NET.since, quit });
+    NET.since = res.seq; NET.host = res.host; NET.gone = res.gone.map(Number);
+    NET.players = res.players; NET.left = res.left;
+    for (const f of fighters) {
+      const n = res.st[f.slot];
+      if (!n || owns(f)) continue;
+      f.net = n;
+      if (n[5] < f.hp) { if (!f.dead) dmgTexts.push({ f, v: f.hp - n[5], red: false, t: 0 }); f.hp = n[5]; }
+      if (n[6]) die(f);
+    }
+    if (fighters.length) {
+      if (res.t > 0) time = res.t;
+      for (const [slot, a] of res.ev) if (fighters[slot] && !fighters[slot].dead) fire(fighters[slot], a);
+    }
+  } catch (e) { NET.ev.unshift(...ev); }
+  return res;
+}
+async function netLoop() {
+  await sync();
+  if (!over) setTimeout(netLoop, 80); else sync(); // последнее сообщение: вышел
+}
+async function lobby() {
+  const end = performance.now() + 10000;
+  const joined = connect();
+  let left = 10, n = 1, timer = 0;
+  const draw = () => {
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.fillStyle = '#1d1430'; ctx.fillRect(0, 0, W, H);
+    drawText('Подбор игроков', W / 2, H / 2 - 50, 'Pusia', 34);
+    drawText(n + ' / ' + CAP, W / 2, H / 2, 'Pusia', 44, '#1fea45');
+    drawText(String(Math.ceil(left)), W / 2, H / 2 + 56, 'Pusia', 30);
+    if (netErr) drawText(netErr, W / 2, H - 30, 'Pusia', 14, '#ff6a55');
+  };
+  timer = setInterval(draw, 100);
+  await joined;
+  while (true) {
+    if (NET) { const r = await sync(); if (r) { n = r.players.length; left = r.left; } }
+    if (!NET || !NET.players) left = (end - performance.now()) / 1000;
+    if (left <= 0 || performance.now() > end + 3000) break;
+    await new Promise((ok) => setTimeout(ok, 300));
   }
+  clearInterval(timer);
+  if (NET && !NET.players) NET = null;
+}
+function setupFighters() {
+  const seed = NET ? NET.seed : 1 + Math.floor(Math.random() * 1e9);
+  const humans = NET ? NET.players : [{ name: PLAYER_NAME, brawler: BRAWLER_ID, lvl: LVL }];
+  const me = NET ? NET.me : 0;
+  const spots = MODE === 2 ? SPAWNS.map(([c, r]) => [(c + 0.5) * T, (r + 0.5) * T + BODY_OFF])
+    : [[MW / 2, MH - T * 2.5 + BODY_OFF], [MW / 2, T * 2.5 + BODY_OFF]];
+  const botLvl = enemyLevel();
+  fighters = spots.map(([x, y], i) => {
+    const h = humans[i];
+    const id = h && BRAWLERS[h.brawler] ? Number(h.brawler) : IDS[(seed + i) % IDS.length];
+    const f = makeFighter(id, h ? h.lvl : botLvl, x, y, h ? h.name : (MODE === 2 ? 'Бот ' + i : 'Бот'), i !== me);
+    f.slot = i; f.bot = !h;
+    if (y < MH / 2) f.face = 0; else f.face = Math.PI;
+    return f;
+  });
+  player = fighters[me];
+}
+
+async function start() {
+  const match = lobby().then(() => {
+    if (NET) MAP = makeMap(seeded(NET.seed % 2147483646 + 1));
+  });
 
   const keys = ['shadow', 'attack', 'joystick', 'stick'];
   for (const id of IDS) {
@@ -1293,6 +1387,10 @@ async function start() {
   }
   if (images['attack']) tints['attack_dark'] = makeTint(images['attack'], 'rgba(0,0,0,0.6)');
 
+  await match;
+  W3 = makeW3();
+  setupFighters();
+  if (NET) netLoop();
   ensureBattle();
   requestAnimationFrame((ts) => { last = ts; loop(ts); });
 }
@@ -1300,4 +1398,4 @@ start();
 })();
 </script>
 </body>
-</html>
+  </html>
