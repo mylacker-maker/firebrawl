@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Server Bridge</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #140d1a; color: #fff; font-family: monospace; font-size: 18px; }
+  .wrap { padding: 24px; }
+  .label { color: #8a7a9a; margin-bottom: 8px; }
+  .url { color: #1fea45; word-break: break-all; margin-bottom: 24px; }
+  .err { color: #ff4a3d; }
+  .hash { color: #ffd34a; word-break: break-all; }
+  button { background: #3a3260; color: #fff; border: 0; padding: 12px 20px; border-radius: 10px; font-size: 16px; margin-top: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="label">Firebase URL:</div>
+  <div class="url" id="src">https://andchat-12b2c-default-rtdb.firebaseio.com/server.json</div>
+
+  <div class="label">Ссылка с сервера:</div>
+  <div class="url" id="out">загрузка...</div>
+
+  <div class="label">Мост в #hash:</div>
+  <div class="hash" id="h">—</div>
+
+  <button id="retry">Повторить</button>
+</div>
+
+<script>
+'use strict';
+
+const FIREBASE_URL = 'https://andchat-12b2c-default-rtdb.firebaseio.com/server.json';
+const outEl = document.getElementById('out');
+const hEl   = document.getElementById('h');
+
+async function fetchServer() {
+  outEl.className = 'url';
+  outEl.textContent = 'загрузка...';
+  hEl.textContent = '—';
+  location.hash = '';
+
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10000);
+    let resp;
+    try {
+      resp = await fetch(FIREBASE_URL, { signal: ctrl.signal, cache: 'no-store' });
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+
+    const data = await resp.json();
+    // Firebase отдаёт либо строку "https://...", либо объект {url: "https://..."}
+    let url = null;
+    if (typeof data === 'string') url = data;
+    else if (data && typeof data === 'object') url = data.url || data.server || null;
+
+    if (!url) throw new Error('поле не найдено в ответе');
+    if (typeof url !== 'string') throw new Error('url не строка');
+    if (!/^https?:\/\//i.test(url)) throw new Error('не похоже на URL: ' + url);
+
+    url = url.replace(/\/+$/, '');
+
+    outEl.textContent = url;
+    hEl.textContent = url;
+    location.hash = url; // мост
+
+    // Дополнительно отдаём в родительское окно, если это iframe
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'serverUrl', url }, '*');
+      }
+    } catch (e) {}
+
+    console.log('[bridge] server =', url);
+  } catch (e) {
+    outEl.className = 'url err';
+    outEl.textContent = 'Ошибка: ' + e.message;
+    console.warn('[bridge] fetch failed:', e);
+  }
+}
+
+document.getElementById('retry').addEventListener('click', fetchServer);
+fetchServer();
+</script>
+</body>
+</html>
